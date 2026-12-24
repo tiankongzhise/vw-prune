@@ -4,17 +4,18 @@
 
 ## 1. 项目目标与范围
 
-- **目标**：纯 Go、单一静态二进制工具 `vw-prune`，不依赖任何外部 CLI（禁止调用 `bw`、`openssl`、`curl` 等外部进程）。
-- **功能**：获取 `access_token` -> 拉取 Vaultwarden 数据 -> 本地解密个人文件夹名与条目名 -> 按路径前缀/正则级联匹配 -> 批量软删除（进回收站）或硬删除。
-- **非目标（不要实现）**：组织密钥体系 / RSA 私钥、附件、TOTP、完整客户端同步协议。组织 Cipher（`organizationId != nil`）无法用个人 `UserKey` 解密时，跳过名称解密或仅按 `folderId` 过滤。
+- **目标**：纯 Go、单一静态二进制工具 `vw-prune`，不依赖任何外部 CLI（禁止调用 `bw`、`openssl`、`curl` 等外部进程）。同时支持 **CLI 与内嵌 WebUI** 两种操作入口。
+- **功能**：获取 `access_token` -> 拉取 Vaultwarden 数据 -> 本地解密个人文件夹名与条目名 -> 按路径前缀/正则级联匹配 -> 批量软删除（进回收站）或硬删除。用户既能在终端用参数完成，也能在 WebUI 页面中完成预览与确认删除。
+- **非目标（不要实现）**：组织密钥体系 / RSA 私钥、附件、TOTP、完整客户端同步协议；**不要做复杂的 SPA 前端框架或后台常驻多用户服务**。组织 Cipher（`organizationId != nil`）无法用个人 `UserKey` 解密时，跳过名称解密或仅按 `folderId` 过滤。
 - **当前阶段**：仓库已具备 Spec 与文档，核心 Go 代码待实现。
 
 ## 2. 依赖与技术红线
 
 - **Go 版本**：1.22+（`go.mod` 声明 `go 1.22` 或更高兼容版本）。
 - **允许的依赖**：
-  - 标准库（如 `crypto/aes`、`crypto/cipher`、`crypto/hmac`、`crypto/sha256`、`encoding/base64`、`encoding/json`、`encoding/binary`、`net/http`、`net/url`、`strings`、`sort`、`regexp`、`syscall`、`unsafe` 等）。
+  - 标准库（如 `crypto/aes`、`crypto/cipher`、`crypto/hmac`、`crypto/sha256`、`crypto/rand`、`crypto/subtle`、`embed`、`encoding/base64`、`encoding/hex`、`encoding/json`、`encoding/binary`、`net/http`、`net/url`、`strings`、`sort`、`regexp`、`syscall`、`unsafe` 等）。
   - 仅 `golang.org/x/crypto` 下的 `pbkdf2`、`argon2`、`hkdf`（以及间接引入的 `golang.org/x/crypto/internal/...` 和 `golang.org/x/sys` 传递依赖）。
+- **WebUI 也不引外部框架与前端依赖**：只用标准库 `net/http` + `//go:embed`；前端只用原生 HTML/CSS/Vanilla JS，禁止 Gin/Echo/Fiber 等第三方 Web 框架，禁止 Node/npm 构建链，禁止引用公网 CDN 脚本/样式。
 - **不要**为读取 Windows 凭据引入 `go-keyring`、WMI 封装库或 PowerShell 子进程。使用标准库 `syscall.NewLazyDLL("advapi32.dll")` 调用 `CredReadW` 与 `CredFree`（CRED_TYPE_GENERIC = 1），用完必须调用 `CredFree`。
 - Windows 上 `cmdkey` 写入的通用凭据 `CredentialBlob` 是 **UTF-16LE** 字节（可能带末尾 `\x00\x00`）：读取后去除末尾 NUL，按 UTF-16LE 解码为字符串；若长度为奇数或解码异常可回退 UTF-8 处理。`UserName` 即 `email`，Blob 解码结果即 `masterPassword`。
 
@@ -98,7 +99,42 @@ type SyncResp struct {
    - 真实执行条件：显式 `--confirm`，或终端交互输入精确字符串 `YES`（不接受 `y`/`yes`/回车）。
    - 写请求需检查 HTTP 状态码与响应体，任一失败立即停止后续批次并报告已完成的批次数量，避免静默部分失败。
 
-## 6. 机密信息与凭据安全（最高优先级红线）
+## 6. WebUI 设计与安全约束
+
+详细规范见 `vaultwarden-go-minimal-decrypt-spec.md` 第 7 节。实现时重点遵守：
+
+### 6.1 代码组织与内嵌资源
+
+- 核心解密/API/匹配/删除逻辑放在独立内部包（建议 `internal/vault`），**CLI 与 WebUI 共用**，Web handler 里不得复制粘贴另一份删除逻辑。
+- WebUI 放在 `internal/webui`，静态资源（`index.html`、`app.js`、`style.css`）用 `//go:embed` 内嵌；`go build` 单步即可产出包含 WebUI 的完整二进制。
+
+### 6.2 监听、鉴权与 HTTP 安全
+
+- 默认监听 `127.0.0.1:0`（仅本机回环、随机端口）。若用户显式绑定非回环地址，必须在启动日志给出醒目安全警告（启动日志本身禁止包含完整 token，token 只在访问 URL 中输出一次给本机用户）。
+- 会话 token：启动时用 `crypto/rand` 生成 32 字节随机数（hex 或 base64.RawURLEncoding），通过终端输出的 URL fragment（`#token=...`）交给浏览器。前端读取后立即 `history.replaceState(null, '', location.pathname)` 抹掉地址栏 hash，token 只存 JS 内存变量。
+- 所有 `/api/web/*` 接口（除 `/` 静态页外）强制校验请求头 `X-VW-Token`：用 `subtle.ConstantTimeCompare([]byte(got), []byte(want))` 比较，失败返回 `401`。
+- 非 GET 请求校验 `Origin` 头：非空时其 scheme+host 必须与请求 `r.Host` 同源，防恶意网页跨站触发本地服务（CSRF）。
+- 所有响应统一设置：`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`。
+- **禁止在 query string 中传 token**，自定义 `http.Server` 的 `ErrorLog` 与访问日志不得打印请求头或请求体。
+
+### 6.3 本地 API 与一次性预览票据
+
+- `GET /api/web/status`：只返回非敏感状态（`host`、`.env` 是否可读、`target_name` 对应凭据是否存在、脱敏邮箱如 `a***@domain`）。**绝不返回密码、client_secret、access_token**。默认后端按需从 `.env` + Windows 凭据管理器在服务端内存加载凭据，页面无需用户重复输入密码。
+- `POST /api/web/preview`：Body 为 `{target, mode, includeDeleted}`（`mode` 为 `"prefix"` 或 `"regex"`）。在服务端内存完成取 token、prelogin、sync、解密与匹配，返回 `previewId`、匹配文件夹（id/明文名/深度）、匹配条目数、条目明细（id/名称/所属文件夹路径）、跳过的组织条目数。**预览绝不调用任何写接口。**
+- 删除计划缓存（仅内存，带互斥锁保护）：`map[string]*Plan`，`Plan` 记录 Cipher ID 列表、按深度降序排好的 Folder ID 列表、`includeDeleted` 元信息、创建时间与过期时间（5 分钟 TTL）。
+- `POST /api/web/execute`：Body 为 `{previewId, confirmText, hard}`。必须**同时**满足：
+  1. 会话 token 有效；
+  2. `confirmText == "YES"`（精确大写，服务端硬校验，不信任前端按钮状态）；
+  3. `previewId` 在缓存中存在且未过期；取出计划后**立即从缓存删除**（一次性防重放，无论执行成功失败都作废）。
+- 删除执行严格按规范顺序：Cipher 每批 ≤ 500（`hard` 决定走软删还是硬删接口）-> Folder 按深度降序逐个删除。上游报错立即中止后续批次，返回已完成计数与脱敏错误描述（错误串经检查不含 token/密码）。若 `previewId` 无效或过期，返回 `400` 提示重新预览，**绝不回退为按条件临时重算后直接删除**（防止用户没看到最新匹配结果就误删）。
+
+### 6.4 前端 XSS 与数据持久化红线
+
+- 解密出的文件夹名/条目名是**不可信字符串**：前端插入 DOM 一律用 `textContent` 或 `document.createTextNode`，**严禁用 `innerHTML` 拼接**；表格/列表用 DOM API 构建节点。
+- 禁止把 token、密码、条目名称写入 `localStorage` / `sessionStorage` / Cookie / URL 参数。
+- 若前端提供手动输入邮箱/主密码覆盖能力：使用 `<input type="password" autocomplete="off">`，提交后清空输入框，且后端**永不**在响应中回传密码字段。
+
+## 7. 机密信息与凭据安全（最高优先级红线）
 
 本地 `.env` 键：`host`、`client_id`、`client_secret`、`scope`、`grant_type`、`target_name`。
 其中 `target_name` 指向 Windows 凭据管理器 Generic Credential（`UserName` = `email`，`CredentialBlob` = `masterPassword`）。
@@ -111,7 +147,7 @@ type SyncResp struct {
 - **工具调用也禁止泄密**：AI 代理排查 `.env` 或 Windows 凭据时，只读取键名、目标名或长度等元数据；不得用 `cat .env`、`echo $client_secret`、打印完整 CredentialBlob 等方式把机密带入上下文或输出。
 - **`.gitignore`**：`.env` 必须保持被忽略；提交前运行 `git status` / `git check-ignore -v .env` 核对暂存区不含 `.env` 或任何本地凭据文件。
 
-## 7. HTTP 与测试要求
+## 8. HTTP 与测试要求
 
 - HTTP 客户端设置合理超时（例如 `&http.Client{Timeout: 30 * time.Second}`）；`prelogin` 与 OAuth token 请求走 HTTPS（本地 `httptest` 测试除外）。
 - 请求检查 HTTP 状态码（2xx 才算成功），非 2xx 返回包含状态码与接口路径的错误（不要原样回显可能含敏感信息的完整响应体或请求头）。
@@ -120,9 +156,10 @@ type SyncResp struct {
   2. CipherString 往返与验签：随机生成 64 字节密钥，构造 `2.iv|ct|mac`，验证还原原文；篡改 MAC 任意 1 字节必须报错；篡改 ct 也必须因验签失败而报错。
   3. 级联前缀边界：`"work"` 命中 `"work"`、`"work/sub"`，不命中 `"workshop"`。
 - 补充建议测试：PKCS#7 非法填充拒绝、Argon2id 与 PBKDF2 派生长度、`SyncResp` JSON 字段映射（含 `folderId`/`deletedDate` 为 `null`）、500 分批边界（如 1001 个 ID 分为 500/500/1）、删除顺序（先 Cipher 后 Folder 且 Folder 深度降序，可用 `httptest.Server` 记录请求序列断言）。
+- **WebUI 接口测试（基于 `httptest` 直接测 handler）**：无 `X-VW-Token` 或错误 token 返回 `401`；`Origin` 跨域写请求被拒；`/api/web/preview` 在上游只读接口 mock 下返回正确匹配结果且**上游写请求计数为 0**；`/api/web/execute` 在 `confirmText != "YES"`、`previewId` 不存在/已过期/重复使用（重放）时均拒绝执行且上游写请求计数为 0；正常执行路径验证上游调用顺序（先 Cipher 后 Folder、深度降序、每批 ≤ 500）；响应 JSON 中不包含密码/token 字段；安全响应头（CSP、no-store、nosniff）存在。
 - **严禁对真实生产 Vaultwarden 实例做真实删除测试**。集成测试使用 `httptest.NewServer` 模拟全部接口；提交前运行 `gofmt -l .` 与 `go test ./...` 确保通过。
 
-## 8. Git 与协作约定
+## 9. Git 与协作约定
 
 - 只提交代码、测试与文档；提交前检查暂存内容无 `.env`、无凭据、无编译产物。
 - 未经用户明确要求，**不要 push**，不要执行破坏性 git 操作（`reset --hard`、强推等）。

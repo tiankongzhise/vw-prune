@@ -174,3 +174,60 @@ type SyncResp struct {
 1. **HKDF 校验**：确认调用的是 `hkdf.Expand` 而非 `hkdf.New`。
 2. **CipherString 往返与验签**：随机生成 64 字节密钥，按 AES-256-CBC + PKCS#7 + HMAC-SHA256 构造 `2.iv|ct|mac`，验证 `DecryptString` 能正确还原原文，且篡改任意 1 字节 MAC 必然报错。
 3. **级联前缀边界测试**：验证目标 `"work"` 匹配 `"work"` 和 `"work/sub"`，但**不匹配** `"workshop"`。
+
+---
+
+## 7. 配套 WebUI 规范
+
+> **目标**：除命令行外，提供一个内置的简单 WebUI。用户在浏览器中即可完成“检查凭据就绪状态 -> 输入匹配条件并预览（Dry-Run）-> 输入 `YES` 确认并执行软/硬删除”的完整流程。WebUI 与 CLI 必须复用同一套核心解密、匹配与删除代码。
+
+### 7.1 形态与依赖约束
+
+- **纯内嵌静态页面**：后端使用标准库 `net/http`，前端 HTML/CSS/JS 通过 `//go:embed` 打包进同一个静态二进制（或作为字符串常量内嵌）。
+- **零前端构建链 / 零外部 CDN**：使用原生 HTML + CSS + Vanilla JavaScript；禁止使用需要 Node/npm 构建的框架，禁止从公网 CDN 加载脚本或样式。
+- **不引入第三方 Web 框架**：仅使用标准库 `net/http` 实现本地路由与 Handler。
+
+### 7.2 启动与本地访问安全
+
+- 启动方式：CLI 传入 `--web`（或 `serve` 子命令）启动 WebUI 服务，默认监听 **`127.0.0.1:0`**（仅本机回环、自动分配空闲端口）；如指定端口或地址，非回环地址必须显式确认并给出安全告警。
+- **会话令牌鉴权**：启动时生成 32 字节密码学随机令牌（hex/base64url）。启动后在终端打印形如 `http://127.0.0.1:<port>/#token=<random>` 的访问 URL。
+  - 前端从 URL **fragment**（`location.hash`）读取 token 后立即用 `history.replaceState` 清除地址栏 hash，防止留存与泄露；token 仅保存在页面内存变量中。
+  - 所有 `/api/web/*` 请求由前端通过自定义请求头 `X-VW-Token` 携带 token；后端用 `subtle.ConstantTimeCompare` 校验，失败返回 `401`。
+  - 禁止把 token 放在 URL query 参数中（避免进入访问日志与浏览器历史）。
+- **防跨站与响应头**：写接口校验 `Origin`（非空时必须与当前 Host 同源）；所有响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`。
+
+### 7.3 WebUI 本地 HTTP 接口（仅供页面调用）
+
+| 接口 | 方法 | 说明 |
+| :--- | :--- | :--- |
+| `/`（及静态资源） | GET | 返回内嵌页面与静态资源，不要求 token |
+| `/api/web/status` | GET | 返回非敏感配置状态：`host`、`.env` 是否就绪、Windows 凭据是否已找到、`email` 脱敏提示（如 `a***@domain`）；**绝不返回密码、client_secret 或完整 token** |
+| `/api/web/preview` | POST | 执行只读同步与解密匹配（Dry-Run）。Body: `{ "target": "...", "mode": "prefix" \| "regex", "includeDeleted": false }`。返回 `previewId`、匹配文件夹列表（ID/明文路径/深度）、匹配条目数、条目明细（条目 ID/明文名称/所属文件夹路径）、组织跳过计数，并缓存删除计划 |
+| `/api/web/execute` | POST | 执行删除。Body: `{ "previewId": "...", "confirmText": "YES", "hard": false }`。后端强制校验会话 token、`confirmText == "YES"`、`previewId` 存在且未过期/未使用 |
+
+**预览票据（Preview Ticket）约束：**
+
+- 服务端在内存中保存 `previewId -> 删除计划（Cipher IDs、Folder IDs 及深度顺序、hard 标志、过期时间）`，有效期建议 5 分钟，**一次性使用**：执行后（无论成败）立即删除，防止重放。
+- 默认返回的预览只对应预览时确定的 `includeDeleted` 集合；`execute` 阶段不得绕过预览直接删除全库或接受前端任意拼装的超大 ID 集合（仅接受有效 `previewId` 对应的已缓存计划；若需修改软/硬删除类型，重新预览或仅允许在预览选项范围内切换，推荐直接重新预览）。
+- 执行顺序仍严格遵循第 5 节：Cipher 分批（每批 ≤ 500）软删或硬删 -> Folder 按路径深度从深到浅逐个删除。任一上游请求失败即中止后续写操作并返回已完成计数。
+
+### 7.4 页面交互流程（简单三步）
+
+1. **状态确认**：页面加载自动调用 `/api/web/status`。显示服务地址与凭据就绪状态（优先自动使用 `.env` + Windows 凭据，用户无需手填密码；若提供手动覆盖输入，邮箱/主密码输入框使用 `type="password"` 且绝不回填已保存的密码）。
+2. **条件输入与预览**：输入文件夹路径前缀（或切换正则模式）、选择是否包含回收站条目（默认不含）、软删除或硬删除（默认软删除，硬删除需额外勾选风险确认）。点击“预览（Dry-Run）”调用 `/api/web/preview`。
+3. **确认与执行**：页面清晰列出匹配文件夹列表、条目总数与条目名称；用户必须手动在确认框输入精确大写 `YES`，并点击“执行删除”，前端才发送 `/api/web/execute`。执行期间禁用重复提交按钮，完成后展示成功/失败统计。
+
+### 7.5 WebUI 特有的机密与 XSS 红线
+
+- **机密不出服务端内存**：`masterPassword`、`client_secret`、`access_token`、`profile.key`、派生密钥、原始密文**一律不得下发到前端**，也不得出现在前端报错信息中。
+- **前端禁止持久化敏感数据**：禁止写入 `localStorage`、`sessionStorage`、普通 Cookie；后端日志禁止记录 `/api/web/*` 请求体、请求头中的 token 与密码字段。
+- **严防 DOM XSS**：解密出的文件夹名与条目名属于不可信明文（可能包含 `<img onerror=...>` 等恶意字符串）。前端渲染时必须使用 `textContent` / `document.createTextNode`，**严禁使用 `innerHTML` 拼接未转义的名称**；后端 JSON 编码使用标准库 `encoding/json`。
+- WebUI 关闭或进程退出时清空内存中的预览缓存与派生密钥切片（`clear()`）。
+
+### 7.6 WebUI 测试要求
+
+使用标准库 `net/http/httptest` 对 Handler 进行测试（上游 Vaultwarden 也用 `httptest.NewServer` 模拟）：
+
+1. 无有效 `X-VW-Token` 请求 `/api/web/*` 返回 `401`；跨源 `Origin` 的写请求被拒绝。
+2. `/api/web/preview` 只调用上游只读接口（上游写接口调用计数为 0），返回正确的 `previewId` 与匹配列表，且响应 JSON 不包含密码、`client_secret`、`access_token` 或密钥材料。
+3. `/api/web/execute` 在 `confirmText != "YES"`、`previewId` 不存在/过期/重复使用时必须拒绝，且上游写接口调用计数保持为 0；合法请求按第 5 节顺序与批次上限调用上游，执行后该 `previewId` 立即失效。
