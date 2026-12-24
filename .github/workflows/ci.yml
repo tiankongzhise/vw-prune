@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: build-and-test (${{ matrix.os }}, go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            go: "1.22"
+          - os: ubuntu-latest
+            go: "stable"
+          - os: windows-latest
+            go: "stable"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+
+      - name: Check gofmt formatting
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify go.mod and go.sum are tidy
+        shell: bash
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Run go vet
+        shell: bash
+        run: go vet ./...
+
+      - name: Run tests (with race detector on Linux)
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            go test -race -count=1 -coverprofile=coverage.out ./...
+          else
+            go test -count=1 -coverprofile=coverage.out ./...
+          fi
+
+      - name: Build static binary (CGO_ENABLED=0)
+        shell: bash
+        run: CGO_ENABLED=0 go build -trimpath -o vw-prune-bin . && rm -f vw-prune-bin
+
+  cross-build:
+    name: cross-build (${{ matrix.target.goos }}/${{ matrix.target.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { goos: linux, goarch: amd64 }
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+          - { goos: darwin, goarch: arm64 }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
+      - name: Cross-compile pure-Go static binary
+        shell: bash
+        run: |
+          CGO_ENABLED=0 GOOS=${{ matrix.target.goos }} GOARCH=${{ matrix.target.goarch }} \
+            go build -trimpath -ldflags="-s -w" -o vw-prune-cross .
+          rm -f vw-prune-cross
+
+  ci-passed:
+    name: ci-passed
+    if: always()
+    needs:
+      - build-and-test
+      - cross-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all CI jobs succeeded
+        shell: bash
+        run: |
+          echo "build-and-test result: ${{ needs.build-and-test.result }}"
+          echo "cross-build result: ${{ needs.cross-build.result }}"
+          if [ "${{ needs.build-and-test.result }}" != "success" ] || [ "${{ needs.cross-build.result }}" != "success" ]; then
+            echo "CI failed."
+            exit 1
+          fi
+          echo "All required CI checks passed."

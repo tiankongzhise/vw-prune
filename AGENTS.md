@@ -6,15 +6,15 @@
 
 - **目标**：纯 Go、单一静态二进制工具 `vw-prune`，不依赖任何外部 CLI（禁止调用 `bw`、`openssl`、`curl` 等外部进程）。同时支持 **CLI 与内嵌 WebUI** 两种操作入口。
 - **功能**：获取 `access_token` -> 拉取 Vaultwarden 数据 -> 本地解密个人文件夹名与条目名 -> 按路径前缀/正则级联匹配 -> 批量软删除（进回收站）或硬删除。用户既能在终端用参数完成，也能在 WebUI 页面中完成预览与确认删除。
-- **非目标（不要实现）**：组织密钥体系 / RSA 私钥、附件、TOTP、完整客户端同步协议；**不要做复杂的 SPA 前端框架或后台常驻多用户服务**。组织 Cipher（`organizationId != nil`）无法用个人 `UserKey` 解密时，跳过名称解密或仅按 `folderId` 过滤。
-- **当前阶段**：仓库已具备 Spec 与文档，核心 Go 代码待实现。
+- **非目标（不要实现）**：组织密钥体系 / RSA 私钥、附件、TOTP、完整客户端同步协议；**不要做复杂的 SPA 前端框架或后台常驻多用户服务**。组织 Cipher（`organizationId != nil`）无法用个人 `UserKey` 解密名称时，计入 `skippedOrgCount` 并跳过删除。
+- **当前阶段**：核心 Go 代码、CLI、内嵌 WebUI、V1/V2 加解密适配与 GitHub Actions CI **均已实现**。后续修改请保持既有安全边界与测试覆盖。
 
 ## 2. 依赖与技术红线
 
 - **Go 版本**：1.22+（`go.mod` 声明 `go 1.22` 或更高兼容版本）。
 - **允许的依赖**：
   - 标准库（如 `crypto/aes`、`crypto/cipher`、`crypto/hmac`、`crypto/sha256`、`crypto/rand`、`crypto/subtle`、`embed`、`encoding/base64`、`encoding/hex`、`encoding/json`、`encoding/binary`、`net/http`、`net/url`、`strings`、`sort`、`regexp`、`syscall`、`unsafe` 等）。
-  - 仅 `golang.org/x/crypto` 下的 `pbkdf2`、`argon2`、`hkdf`（以及间接引入的 `golang.org/x/crypto/internal/...` 和 `golang.org/x/sys` 传递依赖）。
+  - 仅 `golang.org/x/crypto` 下的 `pbkdf2`、`argon2`、`hkdf`、`chacha20poly1305`（以及间接引入的 `golang.org/x/sys` 传递依赖）。
 - **WebUI 也不引外部框架与前端依赖**：只用标准库 `net/http` + `//go:embed`；前端只用原生 HTML/CSS/Vanilla JS，禁止 Gin/Echo/Fiber 等第三方 Web 框架，禁止 Node/npm 构建链，禁止引用公网 CDN 脚本/样式。
 - **不要**为读取 Windows 凭据引入 `go-keyring`、WMI 封装库或 PowerShell 子进程。使用标准库 `syscall.NewLazyDLL("advapi32.dll")` 调用 `CredReadW` 与 `CredFree`（CRED_TYPE_GENERIC = 1），用完必须调用 `CredFree`。
 - Windows 上 `cmdkey` 写入的通用凭据 `CredentialBlob` 是 **UTF-16LE** 字节（可能带末尾 `\x00\x00`）：读取后去除末尾 NUL，按 UTF-16LE 解码为字符串；若长度为奇数或解码异常可回退 UTF-8 处理。`UserName` 即 `email`，Blob 解码结果即 `masterPassword`。
@@ -52,34 +52,43 @@ CipherString 格式：`{type}.{iv_b64}|{ct_b64}|{mac_b64}`，最小实现只支�
 5. 严格 PKCS#7 去填充：校验非空，`padLen := int(plain[len(plain)-1])`，要求 `1 <= padLen && padLen <= aes.BlockSize && padLen <= len(plain)`，且末尾 `padLen` 个字节全部等于 `byte(padLen)`。
 6. 返回值语义：`profile.key` 解密结果是 **64 字节 raw bytes**（非 UTF-8 字符串），所以 `DecryptString` 返回 `[]byte` 最通用；解密文件夹/条目名时再由调用方转 `string`。
 
-### 3.4 UserKey 与名称解密
+### 3.4 UserKey 与名称解密（V1 与 V2 双格式）
 
-- 用 `(encKey, macKey)` 解密 `profile.key` 得到 `userKey`（必须长度为 64），`userEncKey = userKey[:32]`，`userMacKey = userKey[32:64]`。
-- 用 `(userEncKey, userMacKey)` 解密 `folders[].name` 和 `ciphers[].name`。
-- 名称解密失败的单个 Cipher（例如组织条目）：按规范跳过名称解密，不要因此让整个同步/匹配崩溃，但文件夹自身名称解密失败建议报错以便用户排查。
+- 用 `(encKey, macKey)`（或 OAuth token + 主密码派生的 stretched key）解密 `profile.key` 得到原始字节 `userKeyRaw`，统一交给 `ParseUserKeyMaterial(userKeyRaw)` 解析为 `*KeyMaterial`：
+  - **V1（`KeyKindLegacy`）**：`len(userKeyRaw) == 64`，`userKey[:32]` 为 AES encKey，`userKey[32:64]` 为 HMAC macKey。
+  - **V2（`KeyKindCOSE`）**：`userKeyRaw` 为 CBOR `CoseKey` map（外层常带尾部 PKCS#7 类填充字节使总长 >64B；解析前识别并剥离合法尾部填充，或直接从偏移 0 解析首个 CBOR map）。COSE map 标签：`1` = `kty`（对称密钥为 `4`）、`2` = `kid`（可选 `[]byte`）、`3` = `alg`（算法编号，**注意 IANA `A256GCM = 3`**，不是 `1`）、`-1` = 对称密钥 `k`（32 字节）。支持算法：`XAES-256-GCM (-70010)`、`XChaCha20-Poly1305 (-70000)`、`A256GCM (3)`。
+- 名称/密文统一用 `DecryptWithKey(cipherStr, keyMaterial)` 解密，按前缀分发：
+  - **Type 2（`2.iv|ct|mac`）**：仅允许 `KeyKindLegacy`，先 `hmac.Equal` 验签再 AES-CBC + 严格 PKCS#7 去填充。
+  - **Type 7（`7.<base64 COSE_Encrypt0 CBOR>`，单段无 `|`）**：仅允许 `KeyKindCOSE`。CBOR 为 3 元数组 `[protected_bstr, unprotected_map, ciphertext_bstr]`：
+    - `protected`（标签 `1`=alg、`3`=content_type、`4`=kid）必须与 key 的 `Alg`/`KeyID` 一致（若 header 携带）。
+    - `nonce`（iv）在 unprotected map 标签 `5`（回退 protected 标签 `5`）。
+    - **AAD 必须是 RFC 9052 Enc_structure**：`0x83 || cborText("Encrypt0") || cborBytes(protectedBytes) || 0x40`，**不要直接拿 `protBytes` 裸做 AAD**。
+    - `XAES-256-GCM` 实现遵循 C2SP 规范：CMAC 子密钥 `K1`（左移 1 位、MSB 进位时异或 `0x87`），`M1 = 0x00||0x01||0x58||0x00||N[:12]`、`M2 = 0x00||0x02||0x58||0x00||N[:12]`，`Kx = AES_K(M1^K1)||AES_K(M2^K1)`，子 nonce 为 `N[12:]`（12B），再走 AES-256-GCM。
+    - 若 protected `content_type == "application/x.bitwarden.utf8-padded"`，去填充后再返回 UTF-8 文本。
+  - **V2 `SealedCipherBlob`（`ciphers[].name == ""` 且带 `key`/`data`）**：此类条目的名称不在 `name` 字段中！解包链：`UserKey` 解密 `cipher.key` 得 64B 条目 legacy 密钥 -> 用它解密 `data` JSON 中的 `wrapped_cek` 得 CEK 的 CBOR `CoseKey`（通常 `alg=3` A256GCM）-> 用 CEK 解密 `"7." + envelope`（`envelope` 字段本身是不带 `"7."` 前缀的 base64 COSE 字节）-> 解析 CBOR map 的 `"name"`（兼容嵌套在 `"content"` map 内）。
+- **不可读条目保护（红线）**：单个 Cipher 名称解密失败时标记 `NameDecrypted = false`，**绝不写入 `DeletePlan`**（组织条目计入 `skippedOrgCount`，其余计入 `skippedUnreadableCount`）；文件夹名称解密失败仍应报错以便用户排查。
+
+### 3.5 OAuth 与 HTTP 兼容要求（真实 Vaultwarden 实测）
+
+- `POST /identity/connect/token` 的 `application/x-www-form-urlencoded` 表单必须包含 **snake_case** 的 `device_identifier`、`device_name`、`device_type`（`device_identifier` 用 UUIDv4），只放 HTTP 头会报 `device_identifier cannot be blank`。
+- 所有 HTTP 请求必须携带 `Bitwarden-Client-Version` 请求头（当前常量 `DefaultClientVersion = "2026.12.0"`），过旧版本会被服务端 `invalid_client_version` 拒绝。
+- token 接口有 HTTP 429 限流：使用 `Client.EnsureToken` 复用缓存 token（`expires_in` 减 60s 余量），`vaultSession` 复用同一个 `Client` 实例。
 
 ## 4. `/api/sync` 最小结构
 
 ```go
-type SyncResp struct {
-    Profile struct {
-        Key string `json:"key"`
-    } `json:"profile"`
-    Folders []struct {
-        ID   string `json:"id"`
-        Name string `json:"name"`
-    } `json:"folders"`
-    Ciphers []struct {
-        ID             string  `json:"id"`
-        FolderID       *string `json:"folderId"`
-        OrganizationID *string `json:"organizationId"`
-        Name           string  `json:"name"`
-        DeletedDate    *string `json:"deletedDate"`
-    } `json:"ciphers"`
+type SyncCipher struct {
+    ID             string  `json:"id"`
+    FolderID       *string `json:"folderId"`
+    OrganizationID *string `json:"organizationId"`
+    Name           string  `json:"name"`
+    Key            *string `json:"key"`  // V2 SealedCipherBlob 条目密钥
+    Data           *string `json:"data"` // V2 SealedCipherBlob JSON（wrapped_cek / envelope）
+    DeletedDate    *string `json:"deletedDate"`
 }
 ```
 
-注意 JSON tag 全部为小写 camelCase（`name`、`folderId`、`organizationId`、`deletedDate`、`key`）。
+注意 JSON tag 全部为小写 camelCase（`name`、`folderId`、`organizationId`、`deletedDate`、`key`、`data`）。
 
 ## 5. 匹配、删除顺序与安全防呆
 
@@ -159,8 +168,10 @@ type SyncResp struct {
 - **WebUI 接口测试（基于 `httptest` 直接测 handler）**：无 `X-VW-Token` 或错误 token 返回 `401`；`Origin` 跨域写请求被拒；`/api/web/preview` 在上游只读接口 mock 下返回正确匹配结果且**上游写请求计数为 0**；`/api/web/execute` 在 `confirmText != "YES"`、`previewId` 不存在/已过期/重复使用（重放）时均拒绝执行且上游写请求计数为 0；正常执行路径验证上游调用顺序（先 Cipher 后 Folder、深度降序、每批 ≤ 500）；响应 JSON 中不包含密码/token 字段；安全响应头（CSP、no-store、nosniff）存在。
 - **严禁对真实生产 Vaultwarden 实例做真实删除测试**。集成测试使用 `httptest.NewServer` 模拟全部接口；提交前运行 `gofmt -l .` 与 `go test ./...` 确保通过。
 
-## 9. Git 与协作约定
+## 9. CI 与 Git 协作约定（铁律）
 
-- 只提交代码、测试与文档；提交前检查暂存内容无 `.env`、无凭据、无编译产物。
-- 未经用户明确要求，**不要 push**，不要执行破坏性 git 操作（`reset --hard`、强推等）。
-- 修改密码学、匹配或删除逻辑时，同步更新本文件、`README.md` 与对应测试。
+- 只提交代码、测试与文档；提交前检查暂存内容无 `.env`、无凭据、无编译产物，并做机密字符串泄漏比对（`client_secret`、主密码等绝不进入 diff/commit）。
+- **严禁直接 push 或 commit 到 `main` 分支**（本地 `main` 始终保持与 `origin/main` 同步，不在本地 `main` 上开发）。仓库真实远端为 `origin` -> `tiankongzhise/vw-prune`。
+- **唯一允许的合入流程**：切功能分支（`feat/...` / `fix/...`）开发 -> 本地跑通 `gofmt`、`go vet`、`go test -race ./...`（本机需 `CGO_ENABLED=1`）与跨平台编译 -> push **功能分支** -> 创建 Pull Request（`base: main`） -> 等待 GitHub Actions CI 全部通过（特别是聚合检查 **`ci-passed`** 为 `success`） -> **CI 通过后才 merge 进 `main`**。若 CI 失败，在功能分支修复并追加提交重新 push，绝不绕过 CI 强合。
+- 未经用户明确要求，不要执行破坏性 git 操作（`reset --hard`、强推 `--force` 等）。
+- 修改密码学、匹配或删除逻辑时，同步更新本文件、`README.md`、`vaultwarden-go-minimal-decrypt-spec.md` 与对应测试。

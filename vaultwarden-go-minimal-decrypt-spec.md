@@ -231,3 +231,43 @@ type SyncResp struct {
 1. 无有效 `X-VW-Token` 请求 `/api/web/*` 返回 `401`；跨源 `Origin` 的写请求被拒绝。
 2. `/api/web/preview` 只调用上游只读接口（上游写接口调用计数为 0），返回正确的 `previewId` 与匹配列表，且响应 JSON 不包含密码、`client_secret`、`access_token` 或密钥材料。
 3. `/api/web/execute` 在 `confirmText != "YES"`、`previewId` 不存在/过期/重复使用时必须拒绝，且上游写接口调用计数保持为 0；合法请求按第 5 节顺序与批次上限调用上游，执行后该 `previewId` 立即失效。
+
+---
+
+## 8. 实测补充规范：现代 V2 加密、OAuth 兼容与 CI 流程
+
+> 本节记录针对真实新版 Vaultwarden 实例实测后确认并实现的补充规范。与第 1–5 节存在格式差异时，以本节对 V1/V2 并存的说明为准。
+
+### 8.1 OAuth Token 接口与请求头兼容
+
+1. `POST /identity/connect/token`（`grant_type=client_credentials`）的表单除 `grant_type`、`scope`、`client_id`、`client_secret` 外，**必须携带 snake_case 字段** `device_identifier`（UUIDv4）、`device_name`、`device_type`（`8`）。仅放 HTTP 自定义头会被服务端以 `device_identifier cannot be blank` 拒绝。
+2. **所有 API 请求**（token、prelogin、sync、写操作）必须携带请求头 `Bitwarden-Client-Version`（默认常量 `"2026.12.0"`）。服务端会拒绝过低版本（`invalid_client_version`）。
+3. Token 接口存在 HTTP 429 限流：客户端必须缓存 token（按 `expires_in` 提前 60s 过期）并跨请求复用 `http.Client`/token，不得每次预览或删除都重新取 token。
+4. `/api/sync` 中 `profile.key` 为空时回退 `profile.masterKeyEncryptedUserKey`。
+
+### 8.2 两代用户密钥与密文格式
+
+1. **V1（Legacy）**：`profile.key`（Type 2，用 stretched master key 解密）得到 64 字节 `UserKey`（`[:32]` enc、`[32:]` mac）；文件夹与条目名为 `2.iv|ct|mac`。
+2. **V2 UserKey（COSE `CoseKey`）**：`profile.key` 解密后为 CBOR `CoseKey` map（约 68B），尾部常附 PKCS#7 类填充字节使总长 >64B。标签：`1`=`kty`(4=Symmetric)、`2`=`kid`、`3`=`alg`、`-1`=对称密钥 `k`（32B）。支持的 `alg`：
+   - `3`：IANA `A256GCM`（注意不是 `1`）；
+   - `-70000`：`XChaCha20-Poly1305`；
+   - `-70010`：`XAES-256-GCM`（C2SP 规范：CMAC 派生 32B 子密钥 `Kx`，取原 24B nonce 的后 12B 作为 GCM nonce，原 nonce 前 12B 进入 KDF Context `N[:12]`）。
+3. **Type 7 密文**：格式 `7.{base64(CBOR COSE_Encrypt0)}`（单段，无 `|`）。CBOR 结构为 `[protected_bstr, unprotected_map, ciphertext_bstr]`：
+   - AAD 为 RFC 9052 `Enc_structure`：`["Encrypt0", bstr(protected_map_bytes), bstr(external_aad="")]` 的标准 CBOR 编码。
+   - nonce（`iv`）在 unprotected map 标签 `5`（兼容 protected 标签 `5`）；protected 中 `alg`（标签 `1`）必须与 key 算法一致，`kid`（标签 `4`）若存在必须与 key `kid` 一致。
+   - protected `content_type`（标签 `3`）为 `"application/x.bitwarden.utf8-padded"` 时，明文末尾为自长度填充，去填充后须校验填充字节全部相等。
+4. **V2 条目 `SealedCipherBlob`**：此类条目 `cipher.name == ""`，真实数据在 `cipher.key`（条目密钥，`UserKey` 加密的 Type 7 或 Type 2 密文）与 `cipher.data`（JSON 字符串 `{"format_version":1,"wrapped_cek":"...","envelope":"..."}`）：
+   - `UserKey` 解 `cipher.key` 得到 64B 条目 AES-CBC-HMAC 密钥；
+   - 用该条目密钥解 `wrapped_cek` 得到 CEK 的 CBOR `CoseKey`（通常 `alg=3` A256GCM，可带尾部填充）；
+   - 用 CEK 解 `"7." + envelope`（`envelope` 为不带 `"7."` 前缀的 COSE base64 串，content_type 通常为 `cbor-padded`）；
+   - 解析明文中 CBOR map 的 `"name"` 字段（兼容 `"content"` 子 map 中的 `"name"`；解析首个 CBOR 值后忽略尾部填充字节）。
+
+### 8.3 不可读条目永不删除原则
+
+- 凡名称无法解密、缺失密钥/信封字段、认证失败或 CBOR 结构异常的条目，一律标记 `NameDecrypted = false` 并排除在 `DeletePlan` 之外。
+- 属于组织（`organizationId != nil`）的计入 `skippedOrgCount`；其余不可读个人条目计入 `skippedUnreadableCount`。CLI 与 WebUI 预览均向用户展示跳过计数。
+
+### 8.4 CI 与分支合并规范
+
+- CI 工作流 `.github/workflows/ci.yml` 包含 `build-and-test`（Ubuntu Go 1.22 / Ubuntu stable / Windows stable，含 `gofmt`、`go mod tidy` diff 检查、`go vet`、`-race` 测试与 `CGO_ENABLED=0` 构建）、`cross-build`（linux/amd64、windows/amd64、windows/arm64、darwin/arm64）以及聚合检查 `ci-passed`。
+- **严禁直接向 `main` push/commit**。所有变更必须走：功能分支开发 -> push 功能分支 -> 创建 PR（`base: main`） -> **CI 全部通过（`ci-passed` 成功）后 merge 进 `main`**。
