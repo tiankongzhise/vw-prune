@@ -17,7 +17,7 @@ import (
 	"github.com/tiankongzhise/vw-prune/internal/vault"
 )
 
-//go:embed static/index.html static/app.js static/style.css
+//go:embed static/index.html static/app.js static/style.css static/favicon.ico
 var staticFiles embed.FS
 
 // DefaultTicketTTL is how long a preview ticket remains valid.
@@ -67,9 +67,10 @@ type ExecuteResponse struct {
 
 // Dependencies decouples HTTP handlers from credentials, HTTP clients and crypto.
 type Dependencies struct {
-	StatusFunc  func(ctx context.Context) StatusResponse
-	PreviewFunc func(ctx context.Context, req PreviewRequest) (*vault.DeletePlan, error)
-	ExecuteFunc func(ctx context.Context, plan *vault.DeletePlan, hard bool) (*vault.ExecResult, error)
+	StatusFunc   func(ctx context.Context) StatusResponse
+	PreviewFunc  func(ctx context.Context, req PreviewRequest) (*vault.DeletePlan, error)
+	ExecuteFunc  func(ctx context.Context, plan *vault.DeletePlan, hard bool) (*vault.ExecResult, error)
+	ShutdownFunc func() // optional; enables POST /api/web/shutdown when non-nil
 }
 
 type cachedPlan struct {
@@ -105,12 +106,14 @@ type Server struct {
 	ttl   time.Duration
 	now   func() time.Time
 
-	mu    sync.Mutex
-	plans map[string]*cachedPlan
+	mu           sync.Mutex
+	plans        map[string]*cachedPlan
+	shuttingDown bool
 
-	indexHTML []byte
-	appJS     []byte
-	styleCSS  []byte
+	indexHTML  []byte
+	appJS      []byte
+	styleCSS   []byte
+	faviconICO []byte
 }
 
 // GenerateToken returns a 256-bit cryptographically random hex token.
@@ -151,6 +154,9 @@ func NewServer(token string, deps Dependencies, opts ...Option) (*Server, error)
 	if s.styleCSS, err = staticFiles.ReadFile("static/style.css"); err != nil {
 		return nil, err
 	}
+	if s.faviconICO, err = staticFiles.ReadFile("static/favicon.ico"); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -179,15 +185,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/index.html", serveStatic(s.indexHTML, "text/html; charset=utf-8"))
 	mux.HandleFunc("/app.js", serveStatic(s.appJS, "text/javascript; charset=utf-8"))
 	mux.HandleFunc("/style.css", serveStatic(s.styleCSS, "text/css; charset=utf-8"))
+	mux.HandleFunc("/favicon.ico", serveStatic(s.faviconICO, "image/x-icon"))
 
 	mux.Handle("/api/web/status", s.guard(http.MethodGet, s.handleStatus))
 	mux.Handle("/api/web/preview", s.guard(http.MethodPost, s.handlePreview))
 	mux.Handle("/api/web/execute", s.guard(http.MethodPost, s.handleExecute))
+	mux.Handle("/api/web/shutdown", s.guard(http.MethodPost, s.handleShutdown))
 
 	return s.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Only exact static paths are allowed; anything else under / falls through 404.
 		switch r.URL.Path {
-		case "/", "/index.html", "/app.js", "/style.css", "/api/web/status", "/api/web/preview", "/api/web/execute":
+		case "/", "/index.html", "/app.js", "/style.css", "/favicon.ico", "/api/web/status", "/api/web/preview", "/api/web/execute", "/api/web/shutdown":
 			mux.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
@@ -240,7 +248,17 @@ func (s *Server) sameOrigin(r *http.Request, origin string) bool {
 	return strings.EqualFold(u.Scheme, scheme) && strings.EqualFold(u.Host, r.Host)
 }
 
+func (s *Server) isShuttingDown() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shuttingDown
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if s.isShuttingDown() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is shutting down"})
+		return
+	}
 	if s.deps.StatusFunc == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "status provider is not configured"})
 		return
@@ -250,6 +268,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
+	if s.isShuttingDown() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is shutting down"})
+		return
+	}
 	if s.deps.PreviewFunc == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "preview provider is not configured"})
 		return
@@ -314,6 +336,10 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExecute(w http.ResponseWriter, r *http.Request) {
+	if s.isShuttingDown() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is shutting down"})
+		return
+	}
 	if s.deps.ExecuteFunc == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "execute provider is not configured"})
 		return
@@ -357,6 +383,36 @@ func (s *Server) handleExecute(w http.ResponseWriter, r *http.Request) {
 		res = &vault.ExecResult{Hard: req.Hard}
 	}
 	writeJSON(w, http.StatusOK, ExecuteResponse{Result: res})
+}
+
+// handleShutdown stops the local WebUI service after flushing an acknowledgment.
+// It immediately clears all cached preview plans, then invokes ShutdownFunc
+// asynchronously (with a short delay so the HTTP 200 response reaches the browser
+// before the listener is closed). Repeated calls are safe/idempotent.
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if s.deps.ShutdownFunc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "shutdown is not enabled for this server instance"})
+		return
+	}
+	s.mu.Lock()
+	already := s.shuttingDown
+	s.shuttingDown = true
+	for k, entry := range s.plans {
+		if entry != nil && entry.plan != nil {
+			entry.plan.Clear()
+		}
+		delete(s.plans, k)
+	}
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "shutting_down"})
+	if !already {
+		shutdown := s.deps.ShutdownFunc
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			shutdown()
+		}()
+	}
 }
 
 func publicErrorMessage(err error) string {

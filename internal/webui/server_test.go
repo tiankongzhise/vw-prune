@@ -304,3 +304,82 @@ func TestExecuteTicketOneTimeNoReplayAndExpiry(t *testing.T) {
 		t.Fatalf("expired ticket expected 400, got %d", we.Code)
 	}
 }
+
+func TestFaviconAndShutdownEndpoint(t *testing.T) {
+	// Favicon is embedded and served with image/x-icon without token.
+	e := newTestEnv(t)
+	wf := e.req("GET", "/favicon.ico", "", nil, "")
+	if wf.Code != http.StatusOK || wf.Header().Get("Content-Type") != "image/x-icon" {
+		t.Fatalf("favicon expected 200 image/x-icon, got %d %s", wf.Code, wf.Header().Get("Content-Type"))
+	}
+	body := wf.Body.Bytes()
+	if len(body) < 6 || body[0] != 0 || body[1] != 0 || body[2] != 1 || body[3] != 0 {
+		t.Fatal("favicon does not have ICO header magic")
+	}
+
+	// Shutdown disabled (ShutdownFunc nil) -> 503.
+	wsNil := e.req("POST", "/api/web/shutdown", testToken, map[string]any{}, "http://127.0.0.1:54321")
+	if wsNil.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when ShutdownFunc is nil, got %d", wsNil.Code)
+	}
+
+	// Enabled shutdown with guarded auth / method / origin checks.
+	shutdownCh := make(chan int, 1)
+	calls := 0
+	fID := "f-shut"
+	_ = e.fv.AddFolder(fID, "work")
+	_ = e.fv.AddCipher("c-shut", &fID, nil, "item-shut", false)
+	pid := e.createPreview(t, "work")
+	_ = pid
+
+	srv, err := webui.NewServer(testToken, webui.Dependencies{
+		StatusFunc:   func(ctx context.Context) webui.StatusResponse { return webui.StatusResponse{EnvLoaded: true} },
+		ShutdownFunc: func() { calls++; shutdownCh <- calls },
+	}, webui.WithClock(func() time.Time { return *e.clock }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv = srv
+
+	if w := e.req("GET", "/api/web/shutdown", testToken, nil, ""); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET shutdown expected 405, got %d", w.Code)
+	}
+	if w := e.req("POST", "/api/web/shutdown", "wrong-token", map[string]any{}, "http://127.0.0.1:54321"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad token shutdown expected 401, got %d", w.Code)
+	}
+	if w := e.req("POST", "/api/web/shutdown", testToken, map[string]any{}, "https://evil.example.com"); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin shutdown expected 403, got %d", w.Code)
+	}
+	select {
+	case <-shutdownCh:
+		t.Fatal("unauthorized requests must not trigger shutdown")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	wOK := e.req("POST", "/api/web/shutdown", testToken, map[string]any{}, "http://127.0.0.1:54321")
+	if wOK.Code != http.StatusOK || !strings.Contains(wOK.Body.String(), "shutting_down") {
+		t.Fatalf("valid shutdown expected 200, got %d body=%s", wOK.Code, wOK.Body.String())
+	}
+	// Repeated shutdown call is idempotent (still 200, single callback).
+	if w := e.req("POST", "/api/web/shutdown", testToken, map[string]any{}, "http://127.0.0.1:54321"); w.Code != http.StatusOK {
+		t.Fatalf("repeated shutdown expected 200, got %d", w.Code)
+	}
+
+	// Subsequent preview/status/execute are rejected with 503 while shutting down.
+	if w := e.req("POST", "/api/web/preview", testToken, map[string]any{"target": "work"}, "http://127.0.0.1:54321"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("preview after shutdown expected 503, got %d", w.Code)
+	}
+	if w := e.req("GET", "/api/web/status", testToken, nil, ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status after shutdown expected 503, got %d", w.Code)
+	}
+
+	select {
+	case <-shutdownCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ShutdownFunc was not called asynchronously")
+	}
+	time.Sleep(250 * time.Millisecond)
+	if calls != 1 {
+		t.Fatalf("expected ShutdownFunc called exactly once, got %d", calls)
+	}
+}

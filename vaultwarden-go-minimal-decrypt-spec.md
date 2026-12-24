@@ -271,3 +271,12 @@ type SyncResp struct {
 
 - CI 工作流 `.github/workflows/ci.yml` 包含 `build-and-test`（Ubuntu Go 1.22 / Ubuntu stable / Windows stable，含 `gofmt`、`go mod tidy` diff 检查、`go vet`、`-race` 测试与 `CGO_ENABLED=0` 构建）、`cross-build`（linux/amd64、windows/amd64、windows/arm64、darwin/arm64）以及聚合检查 `ci-passed`。
 - **严禁直接向 `main` push/commit**。所有变更必须走：功能分支开发 -> push 功能分支 -> 创建 PR（`base: main`） -> **CI 全部通过（`ci-passed` 成功）后 merge 进 `main`**。
+
+### 8.5 图标、桌面静默启动与 WebUI 关闭服务
+
+1. **图标资源**：`assets/vw-prune.ico`（含 16–256 多尺寸）、`assets/vw-prune.png` 由 `scripts/generate_icon.py`（仅开发期 Pillow 绘图，运行时零依赖）生成；WebUI 内嵌字节一致的 `internal/webui/static/favicon.ico` 并在 `/favicon.ico` 提供（无需 token），页面头部展示小图标。
+2. **Windows 桌面快捷方式与后台静默运行**：
+   - 根目录 `Create-DesktopShortcut.ps1` 使用 `go build -trimpath -ldflags="-s -w -H windowsgui"` 构建 `dist/vw-prune.exe`（Windows GUI 子系统，双击无控制台窗口），并用 `WScript.Shell` 在桌面（`[Environment]::GetFolderPath('Desktop')`）创建 `vw-prune WebUI.lnk`：`TargetPath = dist\vw-prune.exe`，`Arguments = --web --open-browser`，`WorkingDirectory = <仓库根目录>`，`IconLocation = assets\vw-prune.ico,0`。
+   - 因 Windows 默认双击 `.ps1` 打开记事本，另附纯 ASCII 的 `Create-DesktopShortcut.cmd`（UTF-8 BOM 的 `.ps1` 则兼容中文系统 PowerShell 5.1），供用户直接双击生成快捷方式。
+   - `--open-browser`（仅允许与 `--web` 搭配）在监听端口就绪后通过 Win32 `ShellExecuteW`（verb=`open`）直接调起默认浏览器打开完整 `http://127.0.0.1:<port>/#token=...` URL，令牌仅由内存传递给浏览器，不落盘、不经过 `cmd`/`powershell` 中转。
+3. **WebUI 关闭服务按钮**：页面右上角提供「关闭服务」按钮，执行删除中禁用。点击并浏览器确认后调用 `POST /api/web/shutdown`（需有效 `X-VW-Token` 且同源 `Origin` 校验通过）。后端立即标记 `shuttingDown`、清空全部预览票据并拒绝后续业务请求（503），先返回 200 再在后台延迟触发 `ShutdownFunc`（清空会话密码与密钥内存、优雅关闭 HTTP Server 退出进程）。关闭后页面隐藏操作区并清空已展示的明文列表。

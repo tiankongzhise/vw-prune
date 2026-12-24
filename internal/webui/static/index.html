@@ -4,14 +4,29 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>vw-prune · Vaultwarden 清理工具</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <main class="container">
     <header class="header">
-      <h1>vw-prune</h1>
-      <p class="subtitle">Vaultwarden / Bitwarden 文件夹级联匹配与批量清理（内嵌本地 WebUI）</p>
+      <div class="brand">
+        <img src="/favicon.ico" alt="" class="brand-icon" width="44" height="44">
+        <div>
+          <h1>vw-prune</h1>
+          <p class="subtitle">Vaultwarden / Bitwarden 文件夹级联匹配与批量清理（内嵌本地 WebUI）</p>
+        </div>
+      </div>
+      <button id="btn-shutdown" type="button" class="shutdown-btn" title="安全关闭本地后台服务并清空内存中的凭据">关闭服务</button>
     </header>
+
+    <section id="closed-card" class="card closed-card hidden">
+      <h2>本地服务已安全关闭</h2>
+      <p>后台服务已停止，内存中的密钥、凭据与预览缓存已清理。您现在可以关闭此浏览器标签页。</p>
+      <p class="muted">如需再次使用，请双击桌面上的「vw-prune WebUI」快捷方式（或在终端重新运行 vw-prune）。</p>
+    </section>
+
+    <div id="app-body">
 
     <section id="token-panel" class="card warn hidden">
       <h2>需要会话令牌</h2>
@@ -93,6 +108,7 @@
       <h2>执行结果</h2>
       <p id="exec-msg" role="status"></p>
     </section>
+    </div>
   </main>
   <script src="/app.js"></script>
 </body>

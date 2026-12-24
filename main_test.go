@@ -154,7 +154,7 @@ func TestRunFlagValidationAndWebLoopbackLifecycle(t *testing.T) {
 	buf := &syncBuf{}
 	done := make(chan error, 1)
 	go func() {
-		done <- runWeb(runCtx, "127.0.0.1:0", false, "nonexistent.env", buf)
+		done <- runWeb(runCtx, "127.0.0.1:0", false, false, "nonexistent.env", buf)
 	}()
 
 	var urlStr string
@@ -196,5 +196,77 @@ func TestRunFlagValidationAndWebLoopbackLifecycle(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("runWeb did not shut down promptly after context cancellation")
+	}
+}
+
+func TestWebUIShutdownEndpointStopsServer(t *testing.T) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	buf := &syncBuf{}
+	done := make(chan error, 1)
+	go func() {
+		done <- runWeb(runCtx, "127.0.0.1:0", false, false, "nonexistent.env", buf)
+	}()
+
+	var urlStr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, line := range strings.Split(buf.String(), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "http://127.0.0.1:") && strings.Contains(trimmed, "#token=") {
+				urlStr = trimmed
+				break
+			}
+		}
+		if urlStr != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if urlStr == "" {
+		cancel()
+		t.Fatal("WebUI did not print browser URL")
+	}
+	parts := strings.SplitN(urlStr, "#token=", 2)
+	if len(parts) != 2 {
+		cancel()
+		t.Fatal("URL missing token fragment")
+	}
+	baseURL := strings.TrimRight(parts[0], "/")
+	tok := parts[1]
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/web/shutdown", strings.NewReader("{}"))
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-VW-Token", tok)
+	req.Header.Set("Origin", baseURL)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("POST /api/web/shutdown failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("shutdown endpoint returned HTTP %d", resp.StatusCode)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runWeb returned error after HTTP shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runWeb did not stop promptly after POST /api/web/shutdown")
+	}
+
+	// Confirm the HTTP listener is no longer serving.
+	if _, err := http.Get(baseURL); err == nil {
+		t.Fatal("WebUI listener still reachable after shutdown")
 	}
 }

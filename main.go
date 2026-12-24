@@ -40,6 +40,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 		webMode        = fs.Bool("web", false, "start the embedded local WebUI server")
 		listenAddr     = fs.String("listen", "127.0.0.1:0", "listen address for WebUI (default 127.0.0.1:0)")
 		allowRemoteWeb = fs.Bool("allow-remote-web", false, "allow binding WebUI to a non-loopback address (dangerous)")
+		openBrowser    = fs.Bool("open-browser", false, "open the WebUI URL in the default browser automatically after startup")
 		envFile        = fs.String("env-file", ".env", "path to .env configuration file")
 		target         = fs.String("target", "", "target folder path prefix (includes target + '/' subfolders)")
 		regexPattern   = fs.String("regex", "", "regex pattern matched against decrypted folder paths")
@@ -56,7 +57,10 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 		if *target != "" || *regexPattern != "" {
 			return errors.New("do not pass --target or --regex with --web; enter match conditions in the browser")
 		}
-		return runWeb(ctx, *listenAddr, *allowRemoteWeb, *envFile, stdout)
+		return runWeb(ctx, *listenAddr, *allowRemoteWeb, *openBrowser, *envFile, stdout)
+	}
+	if *openBrowser {
+		return errors.New("--open-browser can only be used together with --web")
 	}
 
 	if *target != "" && *regexPattern != "" {
@@ -296,7 +300,7 @@ func runCLI(ctx context.Context, session *vaultSession, opts vault.MatchOptions,
 	return nil
 }
 
-func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, envPath string, stdout io.Writer) error {
+func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBrowser bool, envPath string, stdout io.Writer) error {
 	host, _, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return fmt.Errorf("invalid --listen address: %w", err)
@@ -314,6 +318,9 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, envPath
 
 	session := &vaultSession{envPath: envPath}
 	defer session.close()
+
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	defer cancelSrv()
 
 	deps := webui.Dependencies{
 		StatusFunc: func(ctx context.Context) webui.StatusResponse {
@@ -336,6 +343,12 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, envPath
 				return nil, err
 			}
 			return vault.ExecutePlan(ctx, client, plan, hard, nil)
+		},
+		ShutdownFunc: func() {
+			// Clear decrypted keys and master password from memory immediately,
+			// then cancel the server context to trigger graceful HTTP shutdown.
+			session.close()
+			cancelSrv()
 		},
 	}
 
@@ -362,7 +375,7 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, envPath
 	fmt.Fprintln(stdout, "vw-prune WebUI 已启动。")
 	fmt.Fprintln(stdout, "请在本机浏览器中打开以下 URL（包含会话令牌，请勿转发或截图分享）：")
 	fmt.Fprintf(stdout, "  %s\n", browserURL)
-	fmt.Fprintln(stdout, "按 Ctrl+C 停止服务并清空内存中的凭据。")
+	fmt.Fprintln(stdout, "按 Ctrl+C 或在网页右上角点击「关闭服务」可停止服务并清空内存中的凭据。")
 
 	httpSrv := &http.Server{
 		Handler:           ws.Handler(),
@@ -371,14 +384,23 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, envPath
 		ErrorLog:          log.New(io.Discard, "", 0),
 	}
 
-	srvCtx, cancelSrv := context.WithCancel(ctx)
-	defer cancelSrv()
 	go func() {
 		<-srvCtx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
+
+	if openBrowser {
+		go func() {
+			// Listener is already bound; give Serve a brief moment to start accepting.
+			time.Sleep(120 * time.Millisecond)
+			if err := openInBrowser(browserURL); err != nil {
+				// Never fail the running server just because auto-open failed; print URL if console exists.
+				fmt.Fprintln(os.Stderr, "warning: could not open browser automatically; open the printed URL manually")
+			}
+		}()
+	}
 
 	serveErr := httpSrv.Serve(ln)
 	cancelSrv()
