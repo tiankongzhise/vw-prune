@@ -587,6 +587,22 @@ button.tab-btn.active {
   font-size: 12.5px;
 }
 
+.legacy-warn-text {
+  margin: 0;
+}
+
+.legacy-warn-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.legacy-warn-actions .muted {
+  color: #78350f;
+}
+
 .form-section {
   border: 1px solid #e2e8f0;
   border-radius: 8px;

@@ -207,3 +207,76 @@ func upsertEnvLine(content, key, value string) string {
 	}
 	return out
 }
+
+// LegacySecretEnvKeys are legacy plaintext secret keys that may still exist in
+// .env as fallback configuration. Once secrets are saved in WebUI/SQLite, they
+// can be removed from .env so no plaintext secret remains on disk.
+var LegacySecretEnvKeys = []string{"client_secret", "target_name"}
+
+// RemoveEnvKeys deletes every line whose KEY matches any of keys
+// (case-insensitive) from envPath. Comments, blank lines, VW_PRUNE_ENC_KEY and
+// all unrelated keys are preserved. Returns the unique removed key names in
+// file order. Values are never returned or logged.
+func RemoveEnvKeys(envPath string, keys ...string) ([]string, error) {
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read env file failed: %w", err)
+	}
+	want := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k != "" {
+			want[k] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+
+	lines := strings.Split(string(data), "\n")
+	kept := make([]string, 0, len(lines))
+	seen := make(map[string]bool)
+	var removed []string
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+		probe := strings.TrimSpace(strings.TrimPrefix(trimmed, "export "))
+		k, _, ok := strings.Cut(probe, "=")
+		if ok && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if want[key] {
+				if !seen[key] {
+					seen[key] = true
+					removed = append(removed, key)
+				}
+				continue
+			}
+		}
+		kept = append(kept, raw)
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+
+	out := strings.TrimRight(strings.Join(kept, "\n"), "\n")
+	if out != "" {
+		out += "\n"
+	}
+	dir := filepath.Dir(envPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("create env directory failed: %w", err)
+		}
+	}
+	tmp := envPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(out), 0o600); err != nil {
+		return nil, fmt.Errorf("write env file failed: %w", err)
+	}
+	if err := os.Rename(tmp, envPath); err != nil {
+		_ = os.Remove(tmp)
+		return nil, fmt.Errorf("replace env file failed: %w", err)
+	}
+	return removed, nil
+}

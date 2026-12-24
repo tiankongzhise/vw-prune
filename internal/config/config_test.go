@@ -79,3 +79,48 @@ func TestEnsureEncKeyGeneratesPersistsAndReloads(t *testing.T) {
 		t.Fatalf("Load EncKey mismatch: %v", err)
 	}
 }
+
+func TestRemoveEnvKeysRemovesLegacySecretsOnly(t *testing.T) {
+	dir := t.TempDir()
+	p := dir + "/.env"
+	orig := "# comment mentioning client_secret=do-not-touch\n" +
+		"host=https://vault.example.com\n" +
+		"client_secret=super-secret-value\n" +
+		"export target_name=legacy-target\n" +
+		"VW_PRUNE_ENC_KEY=" + strings.Repeat("ab", 32) + "\n" +
+		"scope=api\n"
+	if err := os.WriteFile(p, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := RemoveEnvKeys(p, LegacySecretEnvKeys...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(removed, ",") != "client_secret,target_name" {
+		t.Fatalf("unexpected removed keys: %v", removed)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	for _, forbidden := range []string{"client_secret=super-secret-value", "target_name=legacy-target"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf(".env still contains %q", forbidden)
+		}
+	}
+	for _, keep := range []string{"# comment mentioning client_secret=do-not-touch", "host=https://vault.example.com", "VW_PRUNE_ENC_KEY=" + strings.Repeat("ab", 32), "scope=api"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf(".env lost expected line %q; content=%q", keep, got)
+		}
+	}
+	cfg, err := Load(p)
+	if err != nil || len(cfg.EncKey) != 32 || cfg.ClientSecret != "" || cfg.TargetName != "" {
+		t.Fatalf("reload after cleanup mismatch: cfg=%+v err=%v", cfg, err)
+	}
+	// Second run is a no-op.
+	removed2, err := RemoveEnvKeys(p, LegacySecretEnvKeys...)
+	if err != nil || len(removed2) != 0 {
+		t.Fatalf("second cleanup should be no-op: removed=%v err=%v", removed2, err)
+	}
+}

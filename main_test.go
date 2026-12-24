@@ -601,3 +601,74 @@ func TestVaultSessionSecretsStorageModes(t *testing.T) {
 		t.Fatalf("expected reused Windows credential password, got mismatch")
 	}
 }
+
+func TestCleanupLegacyEnvSecretsOnlyAfterSavedConfig(t *testing.T) {
+	fv, err := testutil.NewFakeVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fv.Close()
+	envPath := writeFakeEnv(t, fv) // contains legacy plaintext client_secret + target_name
+	ctx := context.Background()
+
+	session := newFakeSession(envPath, fv)
+	defer session.close()
+
+	// Before saving any WebUI config, cleanup must refuse and leave .env untouched.
+	if removed, err := session.CleanupLegacyEnvSecrets(ctx); err == nil || len(removed) != 0 {
+		t.Fatalf("cleanup without saved config must fail, removed=%v err=%v", removed, err)
+	}
+	rawBefore, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rawBefore, []byte("client_secret="+fv.ClientSecret)) {
+		t.Fatal("failed cleanup must not modify .env")
+	}
+
+	// Save complete config into SQLite.
+	if _, err := session.SaveSecrets(ctx, webui.SecretsInput{
+		Host: fv.Server.URL, GrantType: "client_credentials", Scope: "api",
+		ClientID: fv.ClientID, ClientSecret: fv.ClientSecret, Email: fv.Email,
+		MasterPassword: fv.Password, StorageMode: store.StorageModeSQLite,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := session.GetSecrets(ctx)
+	if err != nil || !view.LegacyEnvPlaintext {
+		t.Fatalf("expected legacyEnvPlaintext=true before cleanup, view=%+v err=%v", view, err)
+	}
+
+	removed, err := session.CleanupLegacyEnvSecrets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(removed, ",") != "target_name,client_secret" {
+		t.Fatalf("unexpected removed keys: %v", removed)
+	}
+	rawAfter, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := string(rawAfter)
+	if strings.Contains(after, fv.ClientSecret) || strings.Contains(after, "target_name=") {
+		t.Fatalf(".env still contains legacy plaintext secret fields: %q", after)
+	}
+	if !strings.Contains(after, "VW_PRUNE_ENC_KEY=") {
+		t.Fatal(".env lost VW_PRUNE_ENC_KEY")
+	}
+	view, err = session.GetSecrets(ctx)
+	if err != nil || view.LegacyEnvPlaintext {
+		t.Fatalf("expected legacyEnvPlaintext=false after cleanup, view=%+v err=%v", view, err)
+	}
+
+	// Fresh session must still resolve secrets purely from SQLite + .env key.
+	fresh := &vaultSession{envPath: envPath, dbPath: filepath.Join(filepath.Dir(envPath), "test.db")}
+	defer fresh.close()
+	if err := fresh.ensureSecretsLoaded(); err != nil {
+		t.Fatalf("reload after .env cleanup failed: %v", err)
+	}
+	if fresh.secrets.MasterPassword != fv.Password || fresh.secrets.ClientSecret != fv.ClientSecret {
+		t.Fatal("resolved secrets mismatch after .env cleanup")
+	}
+}

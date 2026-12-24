@@ -462,6 +462,7 @@
         setText('sec-state-master', '未保存');
       }
       show('legacy-env-warning', !!view.legacyEnvPlaintext);
+      setText('cleanup-env-msg', '');
 
       if (view.windowsCredSupported === false) {
         setText('secrets-msg', '当前系统不支持写入 Windows 凭据管理器，仅可使用本地 SQLite 加密存储。');
@@ -526,7 +527,7 @@
         savedMsg = '已保存：连接配置（明文）存入 SQLite；client_secret 与主密码均已用 .env 密钥加密（AES-256-GCM）存入 SQLite。';
       }
       if (view.legacyEnvPlaintext) {
-        savedMsg += ' 提示：.env 中仍保留旧版明文机密字段，确认保存成功后建议手动删除。';
+        savedMsg += ' 提示：.env 中仍保留旧版明文机密字段，可在上方「数据实际存放在哪里？」区域点击「清除 .env 旧版明文机密字段」按钮清理。';
       }
       setText('secrets-msg', savedMsg);
     } catch (err) {
@@ -535,6 +536,29 @@
       clearInput('sec-client-secret');
       clearInput('sec-master-password');
       el('btn-save-secrets').disabled = false;
+    }
+  }
+
+  async function cleanupLegacyEnv() {
+    if (shuttingDown) { return; }
+    var ok = window.confirm('确定从 .env 中删除旧版明文机密字段吗？\n\n将删除 client_secret 与 target_name 两行，保留 VW_PRUNE_ENC_KEY 和其他配置行。\n已保存到 SQLite / Windows 凭据管理器中的机密不受影响。');
+    if (!ok) { return; }
+    el('btn-cleanup-env').disabled = true;
+    setText('cleanup-env-msg', '正在清理 .env...');
+    try {
+      var data = await apiFetch('/api/web/secrets/cleanup-env', 'POST', {});
+      var removed = Array.isArray(data.removedKeys) ? data.removedKeys : [];
+      await loadSecrets();
+      await loadStatus();
+      if (removed.length === 0) {
+        setText('secrets-msg', '未发现可清理的旧版明文字段。');
+      } else {
+        setText('secrets-msg', '已从 .env 删除旧版明文字段：' + removed.join('、') + '（已保留 VW_PRUNE_ENC_KEY 及其他配置行）。');
+      }
+    } catch (err) {
+      setText('cleanup-env-msg', '清理失败：' + err.message);
+    } finally {
+      el('btn-cleanup-env').disabled = false;
     }
   }
 
@@ -873,6 +897,7 @@
   el('btn-force-logout').addEventListener('click', doLogout);
   el('btn-save-secrets').addEventListener('click', saveSecrets);
   el('btn-reload-secrets').addEventListener('click', loadSecrets);
+  el('btn-cleanup-env').addEventListener('click', cleanupLegacyEnv);
   el('mode-sqlite').addEventListener('change', updateStorageModeUI);
   el('mode-windows').addEventListener('change', updateStorageModeUI);
   el('btn-change-login-password').addEventListener('click', changeLoginPassword);

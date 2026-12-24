@@ -89,12 +89,14 @@ type errTest string
 func (e errTest) Error() string { return string(e) }
 
 type authEnv struct {
-	srv     *webui.Server
-	fv      *testutil.FakeVault
-	auth    *fakeAuth
-	mu      sync.Mutex
-	savedIn *webui.SecretsInput
-	view    webui.SecretsView
+	srv            *webui.Server
+	fv             *testutil.FakeVault
+	auth           *fakeAuth
+	mu             sync.Mutex
+	savedIn        *webui.SecretsInput
+	view           webui.SecretsView
+	cleanupCalls   int
+	cleanupRemoved []string
 }
 
 func newAuthEnv(t *testing.T) *authEnv {
@@ -144,6 +146,14 @@ func newAuthEnv(t *testing.T) *authEnv {
 			v := ae.view
 			ae.mu.Unlock()
 			return v, nil
+		},
+		CleanupLegacyEnvFunc: func(ctx context.Context) ([]string, error) {
+			ae.mu.Lock()
+			defer ae.mu.Unlock()
+			ae.cleanupCalls++
+			ae.view.LegacyEnvPlaintext = false
+			removed := append([]string(nil), ae.cleanupRemoved...)
+			return removed, nil
 		},
 	}
 	srv, err := webui.NewServer(testToken, deps)
@@ -459,6 +469,54 @@ func TestSecretsEndpointsValidationAndNoEcho(t *testing.T) {
 	e.mu.Unlock()
 }
 
+func TestCleanupLegacyEnvEndpointRequiresLoginAndReturnsRemovedKeys(t *testing.T) {
+	e := newAuthEnv(t)
+	e.mu.Lock()
+	e.cleanupRemoved = []string{"client_secret", "target_name"}
+	e.view.LegacyEnvPlaintext = true
+	e.mu.Unlock()
+
+	// Not logged in: rejected, callback not invoked.
+	if w := e.do("POST", "/api/web/secrets/cleanup-env", "", map[string]any{}); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without login session, got %d", w.Code)
+	}
+	e.mu.Lock()
+	if e.cleanupCalls != 0 {
+		e.mu.Unlock()
+		t.Fatal("cleanup callback must not run without login")
+	}
+	e.mu.Unlock()
+
+	tok := e.loginAndChange(t, "NewPass-1234")
+	w := e.do("POST", "/api/web/secrets/cleanup-env", tok, map[string]any{})
+	if w.Code != http.StatusOK {
+		t.Fatalf("cleanup expected 200, got %d %s", w.Code, w.Body.String())
+	}
+	var resp webui.CleanupEnvResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(resp.RemovedKeys, ",") != "client_secret,target_name" {
+		t.Fatalf("unexpected removedKeys: %+v", resp.RemovedKeys)
+	}
+	e.mu.Lock()
+	if e.cleanupCalls != 1 {
+		e.mu.Unlock()
+		t.Fatalf("expected cleanup callback once, got %d", e.cleanupCalls)
+	}
+	e.mu.Unlock()
+
+	// GET secrets no longer advertises legacy plaintext fields.
+	w = e.do("GET", "/api/web/secrets", tok, nil)
+	var view webui.SecretsView
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.LegacyEnvPlaintext {
+		t.Fatal("legacyEnvPlaintext should be false after cleanup")
+	}
+}
+
 func TestStaticUIAuthElementsAndNoUnsafeDOMOrStorage(t *testing.T) {
 	e := newAuthEnv(t)
 	html := e.do("GET", "/", "", nil).Body.String()
@@ -469,7 +527,7 @@ func TestStaticUIAuthElementsAndNoUnsafeDOMOrStorage(t *testing.T) {
 		"main-nav", "view-workspace", "view-settings",
 		"nav-workspace", "nav-settings", "tab-secrets", "tab-login", "tab-secondary",
 		"settings-panel-secrets", "settings-panel-login", "settings-panel-secondary",
-		"legacy-env-warning",
+		"legacy-env-warning", "btn-cleanup-env", "cleanup-env-msg",
 	} {
 		if !strings.Contains(html, `id="`+id+`"`) {
 			t.Fatalf("index.html missing element id=%q", id)

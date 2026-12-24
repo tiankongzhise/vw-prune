@@ -67,6 +67,11 @@ type SecretsView struct {
 	LegacyEnvPlaintext bool   `json:"legacyEnvPlaintext"`
 }
 
+// CleanupEnvResponse reports which legacy plaintext keys were removed from .env.
+type CleanupEnvResponse struct {
+	RemovedKeys []string `json:"removedKeys"`
+}
+
 // PreviewRequest is the JSON body for POST /api/web/preview.
 type PreviewRequest struct {
 	Target         string `json:"target"`
@@ -103,14 +108,15 @@ type ExecuteResponse struct {
 
 // Dependencies decouples HTTP handlers from credentials, HTTP clients and crypto.
 type Dependencies struct {
-	StatusFunc      func(ctx context.Context) StatusResponse
-	FoldersFunc     func(ctx context.Context) (*vault.FolderCatalog, error) // optional read-only folder catalog
-	PreviewFunc     func(ctx context.Context, req PreviewRequest) (*vault.DeletePlan, error)
-	ExecuteFunc     func(ctx context.Context, plan *vault.DeletePlan, hard bool) (*vault.ExecResult, error)
-	ShutdownFunc    func() // optional; enables POST /api/web/shutdown when non-nil
-	Auth            AuthBackend
-	SecretsGetFunc  func(ctx context.Context) (SecretsView, error)                  // optional; enables GET /api/web/secrets
-	SecretsSaveFunc func(ctx context.Context, in SecretsInput) (SecretsView, error) // optional; enables POST /api/web/secrets
+	StatusFunc           func(ctx context.Context) StatusResponse
+	FoldersFunc          func(ctx context.Context) (*vault.FolderCatalog, error) // optional read-only folder catalog
+	PreviewFunc          func(ctx context.Context, req PreviewRequest) (*vault.DeletePlan, error)
+	ExecuteFunc          func(ctx context.Context, plan *vault.DeletePlan, hard bool) (*vault.ExecResult, error)
+	ShutdownFunc         func() // optional; enables POST /api/web/shutdown when non-nil
+	Auth                 AuthBackend
+	SecretsGetFunc       func(ctx context.Context) (SecretsView, error)                  // optional; enables GET /api/web/secrets
+	SecretsSaveFunc      func(ctx context.Context, in SecretsInput) (SecretsView, error) // optional; enables POST /api/web/secrets
+	CleanupLegacyEnvFunc func(ctx context.Context) ([]string, error)                     // optional; enables POST /api/web/secrets/cleanup-env
 }
 
 type cachedPlan struct {
@@ -253,6 +259,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/web/auth/password", s.guard(http.MethodPost, true, s.handleChangePassword))
 	mux.Handle("/api/web/secondary-password", s.guard(http.MethodPost, false, s.handleSecondaryPassword))
 	mux.Handle("/api/web/secrets", s.guardMethods([]string{http.MethodGet, http.MethodPost}, false, s.handleSecrets))
+	mux.Handle("/api/web/secrets/cleanup-env", s.guard(http.MethodPost, false, s.handleCleanupEnv))
 	mux.Handle("/api/web/status", s.guard(http.MethodGet, false, s.handleStatus))
 	mux.Handle("/api/web/folders", s.guard(http.MethodPost, false, s.handleFolders))
 	mux.Handle("/api/web/preview", s.guard(http.MethodPost, false, s.handlePreview))
@@ -264,7 +271,7 @@ func (s *Server) Handler() http.Handler {
 		switch r.URL.Path {
 		case "/", "/index.html", "/app.js", "/style.css", "/favicon.ico",
 			"/api/web/auth/state", "/api/web/login", "/api/web/auth/logout", "/api/web/auth/password",
-			"/api/web/secondary-password", "/api/web/secrets",
+			"/api/web/secondary-password", "/api/web/secrets", "/api/web/secrets/cleanup-env",
 			"/api/web/status", "/api/web/folders", "/api/web/preview", "/api/web/execute", "/api/web/shutdown":
 			mux.ServeHTTP(w, r)
 		default:
@@ -366,6 +373,28 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
+}
+
+// handleCleanupEnv removes legacy plaintext secret keys from .env after the
+// user confirms; secrets already saved in SQLite remain untouched.
+func (s *Server) handleCleanupEnv(w http.ResponseWriter, r *http.Request) {
+	if s.isShuttingDown() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is shutting down"})
+		return
+	}
+	if s.deps.CleanupLegacyEnvFunc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "secrets provider is not configured"})
+		return
+	}
+	removed, err := s.deps.CleanupLegacyEnvFunc(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": publicErrorMessage(err)})
+		return
+	}
+	if removed == nil {
+		removed = []string{}
+	}
+	writeJSON(w, http.StatusOK, CleanupEnvResponse{RemovedKeys: removed})
 }
 
 func validateSecretsInput(in *SecretsInput) string {

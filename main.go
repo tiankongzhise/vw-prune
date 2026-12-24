@@ -363,7 +363,6 @@ func (s *vaultSession) GetSecrets(ctx context.Context) (webui.SecretsView, error
 		TargetName:         cfg.TargetName,
 		HasClientSecret:    cfg.ClientSecret != "",
 		WindowsCredSupport: runtime.GOOS == "windows",
-		LegacyEnvPlaintext: cfg.ClientSecret != "" || cfg.TargetName != "",
 	}
 	row, err := s.st.LoadCredentialConfig(cfg.EncKey)
 	if err != nil {
@@ -379,6 +378,7 @@ func (s *vaultSession) GetSecrets(ctx context.Context) (webui.SecretsView, error
 		view.TargetName = row.TargetName
 		view.HasClientSecret = row.ClientSecret != ""
 		view.HasMasterPassword = row.MasterPassword != ""
+		view.LegacyEnvPlaintext = cfg.ClientSecret != "" || cfg.TargetName != ""
 		if row.StorageMode == store.StorageModeWindowsCred {
 			view.HasMasterPassword = false
 			if row.TargetName != "" {
@@ -391,6 +391,66 @@ func (s *vaultSession) GetSecrets(ctx context.Context) (webui.SecretsView, error
 		}
 	}
 	return view, nil
+}
+
+// CleanupLegacyEnvSecrets removes legacy plaintext secret keys (client_secret,
+// target_name) from .env, but only after a complete WebUI-saved configuration
+// exists in SQLite. It refuses to touch .env when no saved config exists or
+// required fields are missing, so the fallback configuration is never lost.
+// Values are never returned or logged.
+func (s *vaultSession) CleanupLegacyEnvSecrets(ctx context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := s.loadConfigLocked()
+	if err != nil {
+		return nil, fmt.Errorf("读取 .env 失败: %w", err)
+	}
+	if err := s.openStoreLocked(); err != nil {
+		return nil, err
+	}
+	row, err := s.st.LoadCredentialConfig(cfg.EncKey)
+	if err != nil {
+		return nil, fmt.Errorf("读取 SQLite 已保存配置失败（请检查 .env 中 VW_PRUNE_ENC_KEY）: %w", err)
+	}
+	if row == nil {
+		return nil, errors.New("尚未在 WebUI 中保存机密配置，不能清理 .env 中的旧版明文机密字段")
+	}
+	if strings.TrimSpace(row.Host) == "" || strings.TrimSpace(row.ClientID) == "" ||
+		strings.TrimSpace(row.Email) == "" || row.ClientSecret == "" {
+		return nil, errors.New("SQLite 中已保存的机密配置不完整，请先在 WebUI 中重新保存完整配置后再清理 .env")
+	}
+	switch row.StorageMode {
+	case store.StorageModeSQLite:
+		if row.MasterPassword == "" {
+			return nil, errors.New("SQLite 中尚未保存主密码，请先在 WebUI 中保存完整配置后再清理 .env")
+		}
+	case store.StorageModeWindowsCred:
+		if strings.TrimSpace(row.TargetName) == "" {
+			return nil, errors.New("SQLite 中缺少 Windows 凭据 TargetName，请先在 WebUI 中重新保存完整配置")
+		}
+	default:
+		return nil, errors.New("SQLite 中的存储方式无效，请先在 WebUI 中重新保存配置")
+	}
+	// Verify the saved config resolves end-to-end before deleting fallback fields.
+	if err := s.ensureSecretsLoadedLocked(cfg); err != nil {
+		return nil, fmt.Errorf("当前已保存的机密配置不可用，未清理 .env: %w", err)
+	}
+	removed, err := config.RemoveEnvKeys(s.envPath, config.LegacySecretEnvKeys...)
+	if err != nil {
+		return nil, err
+	}
+	if len(removed) == 0 {
+		return []string{}, nil
+	}
+	newCfg, err := s.loadConfigLocked()
+	if err != nil {
+		return removed, fmt.Errorf(".env 已清理但重新读取失败: %w", err)
+	}
+	if err := s.ensureSecretsLoadedLocked(newCfg); err != nil {
+		return removed, fmt.Errorf(".env 已清理但重新加载机密失败: %w", err)
+	}
+	return removed, nil
 }
 
 // SaveSecrets validates and stores secrets entered in the WebUI:
@@ -822,6 +882,9 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBro
 		},
 		SecretsSaveFunc: func(ctx context.Context, in webui.SecretsInput) (webui.SecretsView, error) {
 			return session.SaveSecrets(ctx, in)
+		},
+		CleanupLegacyEnvFunc: func(ctx context.Context) ([]string, error) {
+			return session.CleanupLegacyEnvSecrets(ctx)
 		},
 		ShutdownFunc: func() {
 			// Clear decrypted keys and master password from memory immediately,

@@ -90,7 +90,7 @@ Vaultwarden 为零知识端到端加密：`access_token` 只能鉴权 HTTP API�
 - **本地 SQLite 加密（默认）**：主密码与 `client_secret` 均以 `.env` 密钥加密后写入 `vw-prune.db`，数据库内不存在这两个字段的明文。
 - **Windows 凭据管理器**：必须明确填写 `TargetName`。程序调用 `advapi32.dll!CredWriteW` 将 `UserName=email`、`CredentialBlob=UTF-16LE(master password)` 写入该通用凭据；此时主密码不写入 SQLite。若主密码留空则复用该 `TargetName` 下已有凭据（不会覆盖），并校验已有凭据 `UserName` 与所填邮箱一致。
 
-> 若 `.env` 仍保留旧版明文机密字段（`client_secret`、`target_name` 等），它们仅作为 WebUI 尚未保存时的回退；WebUI 保存后程序优先使用 SQLite 中的配置，建议确认保存成功后手动清理 `.env` 中的旧版明文机密字段（WebUI 检测到时会给出提示）。
+> 若 `.env` 仍保留旧版明文机密字段（`client_secret`、`target_name` 等），它们仅作为 WebUI 尚未保存时的回退；WebUI 保存后程序优先使用 SQLite 中的配置。此时「设置 → 机密信息」的「数据实际存放在哪里？」区域会给出提示与 **「清除 .env 旧版明文机密字段」** 按钮：点击并确认后仅删除 `.env` 中的 `client_secret` 与 `target_name` 行，保留 `VW_PRUNE_ENC_KEY` 及其他配置行；未在 WebUI 保存完整配置前后端会拒绝清理，避免丢失回退配置。
 
 ### 3. Windows 凭据管理器（可选旧版回退或 WebUI Windows 凭据模式）
 
@@ -217,7 +217,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 
 1. **登录与强制改密**：首次启动默认登录密码为 `admin`。使用 `admin` 登录后页面强制进入改密界面，必须设置至少 8 位的新登录密码（不能仍为 `admin`）才能继续；服务端同样拦截所有未改密会话。登录会话令牌仅保存在当前页面内存，可随时「退出登录」或「关闭服务」。
 2. **页面分区**：顶部导航分为「清理工作台」与「设置」两个页面，避免单页过长。「设置」内再分为「机密信息」「登录密码」「二级密码」三个标签页；机密信息与密码属于低频操作，不占用常规工作台。
-3. **机密信息配置（设置 → 机密信息）**：仅在首次使用或更换凭据时填写。页面直接展示「数据实际存放在哪里？」对照表与当前已保存状态；连接配置（host、grant_type、scope、client_id、email）明文存 SQLite，`client_secret` 始终用 `.env` 密钥加密存 SQLite，主密码可选择「本地 SQLite 加密」或「Windows 凭据管理器（必填 TargetName，SQLite 不保存主密码）」。保存后界面不回显任何机密；若检测到 `.env` 中仍保留旧版明文机密字段会给出清理提示。
+3. **机密信息配置（设置 → 机密信息）**：仅在首次使用或更换凭据时填写。页面直接展示「数据实际存放在哪里？」对照表与当前已保存状态；连接配置（host、grant_type、scope、client_id、email）明文存 SQLite，`client_secret` 始终用 `.env` 密钥加密存 SQLite，主密码可选择「本地 SQLite 加密」或「Windows 凭据管理器（必填 TargetName，SQLite 不保存主密码）」。保存后界面不回显任何机密；若检测到 `.env` 中仍保留旧版明文机密字段，会给出提示与「清除 .env 旧版明文机密字段」按钮（确认后仅删除 `.env` 的 `client_secret` 与 `target_name` 行）。
 4. **密码设置（设置 → 登录密码 / 二级密码）**：可修改登录密码；设置或修改独立的二级密码（至少 8 位）。执行任何删除前必须先设置二级密码。
 5. **工作台状态条**：工作台顶部仅显示精简状态：凭据是否就绪、主密码存放位置（SQLite 加密 / Windows 凭据 + SQLite 加密 / 旧版 .env 回退）、二级密码是否已设置、服务地址；未配置凭据或未设置二级密码时给出前往对应设置页的按钮，不显示任何密码。
 6. **浏览文件夹与条件预览（Dry-Run）**：凭据就绪后自动从 Vaultwarden 只读同步并解密出全部个人文件夹（也可点「加载 / 刷新我的文件夹列表」手动刷新），显示每个文件夹路径与本级直接条目数，支持关键字实时筛选：
