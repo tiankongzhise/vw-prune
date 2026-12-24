@@ -1,5 +1,7 @@
 # vw-prune
 
+<p align="left"><img src="assets/vw-prune.png" alt="vw-prune icon" width="96" height="96"></p>
+
 一个纯 Go（无外部 CLI 依赖）实现的单文件静态二进制工具，提供 **CLI 与内嵌 WebUI 双模式**，用于 Vaultwarden / Bitwarden 个人文件夹与条目名称的最小解密、按路径前缀或正则进行**级联匹配**，并执行批量**软删除 / 硬删除**。
 
 > 当前状态：**功能已完整实现并通过单元测试与真实实例只读验证**。支持传统 V1 加密（Type 2 `AES-CBC-HMAC`）与 Bitwarden/Vaultwarden 现代 V2 加密（Type 7 `COSE_Encrypt0`、`XAES-256-GCM`、`XChaCha20-Poly1305`、`A256GCM` 用户密钥以及 V2 `SealedCipherBlob` 条目信封）。仓库启用 GitHub Actions CI，采用“功能分支 → PR → CI 通过 → 合并 main”的协作流程。
@@ -122,6 +124,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 | `--dry-run` | `true` | 仅预览；设为 `--dry-run=false` 时进入终端交互确认（输入精确 `YES`） |
 | `--confirm` | `false` | 跳过 Dry-Run 与交互确认，直接执行删除 |
 | `--web` | `false` | 启动内嵌 WebUI（不能与 `--target`/`--regex` 同用） |
+| `--open-browser` | `false` | WebUI 启动后自动在系统默认浏览器中打开带令牌访问 URL（仅可与 `--web` 同用） |
 | `--listen <addr>` | `127.0.0.1:0` | WebUI 监听地址（仅回环地址默认允许） |
 | `--allow-remote-web` | `false` | 显式允许 WebUI 绑定非回环地址（危险，仅自用内网调试慎用） |
 
@@ -168,6 +171,21 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 2. **条件预览（Dry-Run）**：输入文件夹路径前缀（或切换为正则模式），选择是否包含回收站条目，点击“预览”查看将命中的文件夹列表、条目总数、条目名称以及跳过的组织/不可读条目数。
 3. **确认执行**：核对预览结果后，在页面确认框手动输入精确大写 `YES` 并点击执行；后端再次强制校验会话令牌、`YES` 文本与一次性预览票据（默认 5 分钟 TTL、用后即焚防重放）后才真正分批调用上游删除接口。
 
+### 桌面快捷方式（Windows 后台静默运行）与一键关闭
+
+项目自带图标（`assets/vw-prune.ico`、`assets/vw-prune.png`，由 `scripts/generate_icon.py` 生成）以及桌面快捷方式生成脚本：
+
+- **一键生成快捷方式（推荐）**：在仓库根目录双击 **`Create-DesktopShortcut.cmd`**（或在 PowerShell 中执行 `.\Create-DesktopShortcut.ps1` / 右键 `.ps1` →「使用 PowerShell 运行」）。
+  - Windows 默认双击 `.ps1` 会打开记事本，因此额外提供了 `.cmd` 包装器自动以 `-ExecutionPolicy Bypass` 调用该脚本。
+  - 脚本会自动执行 `go build -trimpath -ldflags="-s -w -H windowsgui" -o dist\vw-prune.exe .` 构建**无控制台子系统**的可执行文件，并在桌面（自动识别 OneDrive 桌面重定向）生成 **`vw-prune WebUI.lnk`**，图标指向 `assets/vw-prune.ico`，工作目录设为仓库根目录（确保读取到 `.env`）。
+- **双击桌面快捷方式的效果**：后台静默启动本地 WebUI 服务，**不弹出任何黑窗口（cmd/powershell 窗口均不出现）**，并自动通过 Win32 `ShellExecuteW` 在默认浏览器中打开带 `#token=...` 的访问地址（令牌从内存直达浏览器，不写入任何临时文件）。
+- **关闭后台服务**：在 WebUI 页面右上角点击 **「关闭服务」** 按钮（浏览器弹出确认提示，正在执行删除时该按钮禁用以防中断批次）。确认后：
+  1. 前端调用受会话令牌与 Origin 双重保护的 `POST /api/web/shutdown`；
+  2. 服务端立即作废并清空所有内存中的预览票据计划，向浏览器返回 `200 {"status":"shutting_down"}`，随后停止 HTTP 服务、清空会话中的密码与派生密钥内存并退出进程；
+  3. 页面切换为「本地服务已安全关闭」提示，同时清空页面中已渲染的文件夹/条目列表与输入框。之后直接关闭浏览器标签页即可，无需去任务管理器结束进程。
+
+脚本可选参数：`.\Create-DesktopShortcut.ps1 -NoBuild`（复用已有 `dist\vw-prune.exe` 仅重建快捷方式）、`-Launch`（创建后立即启动一次）。
+
 ## 项目结构
 
 ```text
@@ -181,6 +199,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 │   ├── webui/                         # 内嵌 WebUI HTTP 服务、安全中间件、一次性预览票据与静态资源
 │   └── testutil/                      # 测试专用模拟 Vaultwarden（httptest，合成随机密钥）
 ├── .github/workflows/ci.yml           # GitHub Actions CI（测试 + 交叉编译 + ci-passed 汇总检查）
+├── Create-DesktopShortcut.ps1 / .cmd  # 构建 -H windowsgui 静默版本并创建桌面快捷方式
+├── assets/                            # 项目图标 vw-prune.ico / vw-prune.png
+├── scripts/generate_icon.py           # 图标生成脚本（仅开发期生成静态资源，Go 不依赖 Pillow）
 ├── .env.example                       # 无真实值的 .env 模板
 ├── vaultwarden-go-minimal-decrypt-spec.md # 需求与规范（含第 7 节 WebUI、第 8 节 V2 实测补充规范）
 └── AGENTS.md                          # 贡献者与 AI 代理工程约束

@@ -16,14 +16,58 @@ body {
   padding: 24px 16px 48px;
 }
 
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.brand-icon {
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
 .header h1 {
   margin: 0 0 4px;
   font-size: 28px;
 }
 
 .subtitle {
-  margin: 0 0 20px;
+  margin: 0;
   color: #52606d;
+  font-size: 14px;
+}
+
+.shutdown-btn {
+  background: #ffffff;
+  color: #b91c1c;
+  border: 1px solid #fca5a5;
+  font-weight: 600;
+  white-space: nowrap;
+  margin-top: 4px;
+}
+
+.shutdown-btn:hover:not(:disabled) {
+  background: #fef2f2;
+}
+
+.closed-card {
+  text-align: center;
+  border-color: #86efac;
+  background: #f0fdf4;
+  padding: 36px 24px;
+}
+
+.closed-card h2 {
+  color: #166534;
 }
 
 .card {

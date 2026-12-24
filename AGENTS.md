@@ -135,6 +135,12 @@ type SyncCipher struct {
   1. 会话 token 有效；
   2. `confirmText == "YES"`（精确大写，服务端硬校验，不信任前端按钮状态）；
   3. `previewId` 在缓存中存在且未过期；取出计划后**立即从缓存删除**（一次性防重放，无论执行成功失败都作废）。
+- `POST /api/web/shutdown`（`guard` 中间件保护，校验 `X-VW-Token`、Origin、POST 方法）：
+  - 仅当配置了 `Dependencies.ShutdownFunc` 时可用，否则返回 `503`。
+  - 调用后先在互斥锁下设置 `shuttingDown = true` 并**立即清空 `s.plans` 中所有缓存删除计划**，随后返回 `200 {"status":"shutting_down"}`，再在独立 goroutine 延迟约 150ms 执行 `ShutdownFunc`（确保响应已刷给浏览器再关监听器）；重复调用幂等（回调只执行一次）。
+  - 一旦进入 `shuttingDown` 状态，`status`/`preview`/`execute` 一律返回 `503`，防止关闭途中又发起删除。
+  - `main.go` 中的 `ShutdownFunc` 实现：`session.close()`（立即清理内存密码与解密视图）+ `cancelSrv()`（触发 `httpSrv.Shutdown` 优雅停机）。
+- 前端「关闭服务」按钮：正在执行删除（`executing == true`）时必须禁用，避免中断上游批次写入；关闭成功后切换显示 `#closed-card` 隐藏 `#app-body`，并清空页面 DOM 中的明文列表与输入框。
 - 删除执行严格按规范顺序：Cipher 每批 ≤ 500（`hard` 决定走软删还是硬删接口）-> Folder 按深度降序逐个删除。上游报错立即中止后续批次，返回已完成计数与脱敏错误描述（错误串经检查不含 token/密码）。若 `previewId` 无效或过期，返回 `400` 提示重新预览，**绝不回退为按条件临时重算后直接删除**（防止用户没看到最新匹配结果就误删）。
 
 ### 6.4 前端 XSS 与数据持久化红线

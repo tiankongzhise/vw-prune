@@ -39,3 +39,6 @@ go.work.sum
 
 # Local agent workspace memory / state
 .workbuddy-ai/
+
+# Local silent WebUI build output
+/dist/

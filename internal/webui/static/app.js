@@ -16,6 +16,7 @@
   var currentPreviewId = null;
   var currentHard = false;
   var executing = false;
+  var shuttingDown = false;
 
   function el(id) { return document.getElementById(id); }
 
@@ -72,6 +73,7 @@
   }
 
   async function loadStatus() {
+    if (shuttingDown) { return; }
     if (!sessionToken) {
       show('token-panel', true);
       setText('status-msg', '请先输入会话令牌后再加载状态。');
@@ -94,6 +96,34 @@
     var confirmVal = el('confirm-input').value;
     var canRun = Boolean(currentPreviewId) && confirmVal === 'YES' && !executing;
     el('btn-execute').disabled = !canRun;
+    el('btn-shutdown').disabled = executing || shuttingDown;
+  }
+
+  function showServiceClosed() {
+    currentPreviewId = null;
+    el('confirm-input').value = '';
+    el('target').value = '';
+    clearNode(el('folders-list'));
+    clearNode(el('ciphers-body'));
+    show('token-panel', false);
+    show('app-body', false);
+    show('closed-card', true);
+  }
+
+  async function shutdownService() {
+    if (shuttingDown || executing) { return; }
+    var ok = window.confirm('确定关闭 vw-prune 本地后台服务吗？\n\n关闭后内存中的密钥与缓存将被清理，当前页面将无法继续操作；下次使用请重新双击桌面快捷方式。');
+    if (!ok) { return; }
+    shuttingDown = true;
+    updateExecuteButton();
+    el('btn-preview').disabled = true;
+    el('btn-shutdown').textContent = '正在关闭...';
+    try {
+      await apiFetch('/api/web/shutdown', 'POST', {});
+    } catch (err) {
+      // Even if the socket closed before the response arrived, the server is going down.
+    }
+    showServiceClosed();
   }
 
   function resetPreview() {
@@ -107,6 +137,7 @@
   }
 
   async function runPreview() {
+    if (shuttingDown) { return; }
     if (!sessionToken) {
       show('token-panel', true);
       setText('preview-msg', '会话令牌缺失，请先提供令牌。');
@@ -212,6 +243,7 @@
     }
   }
 
+  el('btn-shutdown').addEventListener('click', shutdownService);
   el('hard').addEventListener('change', function () {
     show('mode-warning', el('hard').checked);
     if (currentPreviewId) {
