@@ -12,8 +12,8 @@
 
 1. **`.env` 仅保存本地加密密钥（推荐自动生成）**：首次运行 `--web` 时若 `.env` 缺少 `VW_PRUNE_ENC_KEY`，程序会以 `crypto/rand` 生成 256 位随机密钥并写回 `.env`（权限 `0600`，永不打印密钥内容）。密钥与密文分离存放，**不会存入 SQLite**；也不会由登录密码/二级密码派生（原因见下方「密钥放置决策」）。
 2. **WebUI 登录 + 默认密码强制修改**：首次启动默认登录密码为 `admin`（数据库仅存 PBKDF2-SHA256 哈希，60 万次迭代）。使用 `admin` 登录后，服务端强制要求立即修改密码（`must_change_password` 门禁拦截所有其他接口），未修改前无法预览或删除；新密码至少 8 位且不能仍为 `admin`。登录会话令牌仅存在于浏览器 JS 内存中（`X-Auth-Token` 请求头），不写 Cookie/localStorage/URL。
-3. **机密信息改为在 WebUI 填写并加密落盘**：`host`、`grant_type`、`scope`、`client_id`、`client_secret`、`email`、主密码在 WebUI 表单填写，保存时用 `.env` 中的密钥以 **AES-256-GCM**（随机 nonce + 字段 AAD 绑定）加密后存入本地 SQLite（默认 `vw-prune.db`）。也可选择把**主密码**存入 **Windows 凭据管理器**（必须明确填写凭据 `TargetName`；`UserName`=邮箱，`CredentialBlob`=UTF-16LE 主密码，通过 `advapi32.dll` 的 `CredWriteW` 写入）；该模式下主密码完全不进 SQLite，`client_secret` 仍以 `.env` 密钥加密存 SQLite。所有机密字段保存后永不回显。
-4. **二级密码（删除确认专用）**：登录后须在「安全设置」中设置独立二级密码（至少 8 位，PBKDF2-SHA256 哈希存储）。WebUI 执行任何软/硬删除时，服务端在消耗一次性预览票据之前校验二级密码；输错不会作废预览票据，但连续 5 次失败会锁定 1 分钟。CLI 真实删除同样必须提供 `--secondary-password`（或环境变量 `VW_PRUNE_SECONDARY_PASSWORD`，或在终端交互输入）。
+3. **机密信息改为在 WebUI 填写并按字段分类存储**：连接配置（`host`、`grant_type`、`scope`、`client_id`、`email`、`TargetName`）以明文存入本地 SQLite（`credentials_config` 表，属于非机密配置）；真正的机密字段用 `.env` 中的密钥以 **AES-256-GCM**（随机 nonce + 字段 AAD 绑定）加密后存入同一张表：`client_secret` 始终加密存 SQLite；主密码在「SQLite 模式」下加密存 SQLite，在「Windows 凭据管理器模式」下改为写入指定 `TargetName` 的 Windows 通用凭据（`UserName`=邮箱，`CredentialBlob`=UTF-16LE 主密码，通过 `advapi32.dll` 的 `CredWriteW` 写入），此时 SQLite 完全不保存主密码（也不保存其密文）。所有机密字段保存后永不回显。详见「配置与凭据 → 数据存放位置」。
+4. **二级密码（删除确认专用）**：登录后须在「设置 → 二级密码」中设置独立二级密码（至少 8 位，PBKDF2-SHA256 哈希存储）。WebUI 执行任何软/硬删除时，服务端在消耗一次性预览票据之前校验二级密码；输错不会作废预览票据，但连续 5 次失败会锁定 1 分钟。CLI 真实删除同样必须提供 `--secondary-password`（或环境变量 `VW_PRUNE_SECONDARY_PASSWORD`，或在终端交互输入）。
 
 ### 密钥放置决策：为什么选「`.env` 自动生成随机密钥 + SQLite 存密文」
 
@@ -74,12 +74,23 @@ Vaultwarden 为零知识端到端加密：`access_token` 只能鉴权 HTTP API�
 
 ### 2. WebUI 机密填写（推荐主路径）
 
-登录 WebUI 后在「2. 机密信息配置」填写 `host`、`grant_type`、`scope`、`client_id`、`client_secret`、`email`、主密码，并选择存储方式：
+登录 WebUI 后在「设置 → 机密信息」填写连接配置与凭据。各字段的实际存放位置如下：
 
-- **本地 SQLite 加密存储（默认）**：主密码与 `client_secret` 使用 `.env` 中的 `VW_PRUNE_ENC_KEY` 以 AES-256-GCM 加密后写入 `vw-prune.db`（`credentials_config` 表），数据库内不存在明文机密。
-- **Windows 凭据管理器存储**：必须明确填写 `TargetName`。程序调用 `advapi32.dll!CredWriteW` 将 `UserName=email`、`CredentialBlob=UTF-16LE(master password)` 写入该通用凭据；此时主密码不写入 SQLite，`client_secret` 仍以 `.env` 密钥加密存 SQLite。若主密码留空则复用该 `TargetName` 下已有凭据（不会覆盖），并校验已有凭据 `UserName` 与所填邮箱一致。
+| 数据项 | 存放位置 | 保存形式 |
+| :--- | :--- | :--- |
+| `host`、`grant_type`、`scope`、`client_id`、`email`、`TargetName` | 本地 SQLite `vw-prune.db`（`credentials_config` 表） | **明文**（连接配置，不属于机密） |
+| `client_secret` | 本地 SQLite `vw-prune.db`（`client_secret_enc` 列） | **AES-256-GCM 密文**（密钥为 `.env` 中 `VW_PRUNE_ENC_KEY`；随机 nonce + 字段 AAD） |
+| 主密码（SQLite 模式） | 本地 SQLite `vw-prune.db`（`master_password_enc` 列） | **AES-256-GCM 密文**（同上） |
+| 主密码（Windows 凭据模式） | Windows 凭据管理器（指定 `TargetName`） | 系统凭据保护；**SQLite 不保存主密码，也不保存其密文** |
+| 登录密码、二级密码 | 本地 SQLite `vw-prune.db`（`app_meta` 表） | PBKDF2-SHA256（60 万次迭代、随机盐）哈希，不可逆 |
+| `VW_PRUNE_ENC_KEY` | 项目目录 `.env` 文件 | 明文 64 位 hex 随机密钥；**不写入 SQLite** |
 
-WebUI 登录密码、二级密码均仅以 PBKDF2-SHA256（60 万次迭代、随机盐）哈希形式保存在 `vw-prune.db` 的 `app_meta` 表。
+「主密码存放位置」只影响主密码：`client_secret` 在任何模式下都以 `.env` 密钥加密存入 SQLite。
+
+- **本地 SQLite 加密（默认）**：主密码与 `client_secret` 均以 `.env` 密钥加密后写入 `vw-prune.db`，数据库内不存在这两个字段的明文。
+- **Windows 凭据管理器**：必须明确填写 `TargetName`。程序调用 `advapi32.dll!CredWriteW` 将 `UserName=email`、`CredentialBlob=UTF-16LE(master password)` 写入该通用凭据；此时主密码不写入 SQLite。若主密码留空则复用该 `TargetName` 下已有凭据（不会覆盖），并校验已有凭据 `UserName` 与所填邮箱一致。
+
+> 若 `.env` 仍保留旧版明文机密字段（`client_secret`、`target_name` 等），它们仅作为 WebUI 尚未保存时的回退；WebUI 保存后程序优先使用 SQLite 中的配置，建议确认保存成功后手动清理 `.env` 中的旧版明文机密字段（WebUI 检测到时会给出提示）。
 
 ### 3. Windows 凭据管理器（可选旧版回退或 WebUI Windows 凭据模式）
 
@@ -187,7 +198,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 
 1. 默认 `--dry-run=true`，不发起任何写请求。
 2. 只有显式传入 `--confirm`，或 `--dry-run=false` 后在终端输入精确大写 `YES`（不接受 `yes`/`y`），才会进入删除确认。
-3. **真实删除必须通过二级密码校验**（`--secondary-password` / `VW_PRUNE_SECONDARY_PASSWORD` / 终端交互输入；二级密码在 WebUI「安全设置」中设置并仅存 PBKDF2 哈希）。校验失败直接报错退出且零写请求。
+3. **真实删除必须通过二级密码校验**（`--secondary-password` / `VW_PRUNE_SECONDARY_PASSWORD` / 终端交互输入；二级密码在 WebUI「设置 → 二级密码」中设置并仅存 PBKDF2 哈希）。校验失败直接报错退出且零写请求。
 4. 默认排除已在回收站的条目，除非显式指定 `--include-deleted`。
 
 ### WebUI 模式
@@ -205,15 +216,16 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 启动后终端会打印一个带会话令牌的本地地址（形如 `http://127.0.0.1:<port>/#token=...`），复制到本机浏览器打开即可。首次启动会自动生成 `.env` 加密密钥（若缺失）并初始化 SQLite 数据库；页面流程如下：
 
 1. **登录与强制改密**：首次启动默认登录密码为 `admin`。使用 `admin` 登录后页面强制进入改密界面，必须设置至少 8 位的新登录密码（不能仍为 `admin`）才能继续；服务端同样拦截所有未改密会话。登录会话令牌仅保存在当前页面内存，可随时「退出登录」或「关闭服务」。
-2. **机密信息配置**：在「机密信息配置」卡片填写 Vaultwarden 地址、OAuth 参数、`client_id`/`client_secret`、邮箱与主密码，选择「本地 SQLite 加密存储」或「Windows 凭据管理器存储（必填 TargetName）」。保存后立即加密落盘，界面不回显任何机密。
-3. **安全设置（二级密码）**：设置独立的二级密码（至少 8 位）。执行任何删除前必须设置二级密码；可在此修改登录密码与二级密码。
-4. **状态确认**：显示服务地址、`.env` 密钥状态、存储方式、TargetName、脱敏邮箱、二级密码是否已设置等，不显示任何密码。
-5. **浏览文件夹与条件预览（Dry-Run）**：凭据就绪后自动从 Vaultwarden 只读同步并解密出全部个人文件夹（也可点「加载 / 刷新我的文件夹列表」手动刷新），显示每个文件夹路径与本级直接条目数，支持关键字实时筛选：
+2. **页面分区**：顶部导航分为「清理工作台」与「设置」两个页面，避免单页过长。「设置」内再分为「机密信息」「登录密码」「二级密码」三个标签页；机密信息与密码属于低频操作，不占用常规工作台。
+3. **机密信息配置（设置 → 机密信息）**：仅在首次使用或更换凭据时填写。页面直接展示「数据实际存放在哪里？」对照表与当前已保存状态；连接配置（host、grant_type、scope、client_id、email）明文存 SQLite，`client_secret` 始终用 `.env` 密钥加密存 SQLite，主密码可选择「本地 SQLite 加密」或「Windows 凭据管理器（必填 TargetName，SQLite 不保存主密码）」。保存后界面不回显任何机密；若检测到 `.env` 中仍保留旧版明文机密字段会给出清理提示。
+4. **密码设置（设置 → 登录密码 / 二级密码）**：可修改登录密码；设置或修改独立的二级密码（至少 8 位）。执行任何删除前必须先设置二级密码。
+5. **工作台状态条**：工作台顶部仅显示精简状态：凭据是否就绪、主密码存放位置（SQLite 加密 / Windows 凭据 + SQLite 加密 / 旧版 .env 回退）、二级密码是否已设置、服务地址；未配置凭据或未设置二级密码时给出前往对应设置页的按钮，不显示任何密码。
+6. **浏览文件夹与条件预览（Dry-Run）**：凭据就绪后自动从 Vaultwarden 只读同步并解密出全部个人文件夹（也可点「加载 / 刷新我的文件夹列表」手动刷新），显示每个文件夹路径与本级直接条目数，支持关键字实时筛选：
    - 点某行的 **「填入」**：把该文件夹路径填入匹配目标（前缀模式）；
    - 点某行的 **「预览」**：直接为该文件夹生成 Dry-Run 预览（自动级联包含子文件夹），并滚动到预览结果区域；仍然保持 Dry-Run 只读，不会直接执行删除。
    
    也可以在下方手动输入前缀或切换正则模式，选择是否包含回收站条目后点击预览。预览结果会列出命中的文件夹列表、条目总数、条目名称以及跳过的组织/不可读条目数。
-6. **确认执行**：核对预览结果后，在页面确认框输入**二级密码**并输入精确大写 `YES` 后点击执行；后端依次强制校验登录会话、`YES` 文本、二级密码与一次性预览票据（默认 5 分钟 TTL、用后即焚防重放）后才真正分批调用上游删除接口。二级密码错误不会消耗预览票据，可修正后重试（连续失败 5 次锁定 1 分钟）。
+7. **确认执行**：核对预览结果后，在页面确认框输入**二级密码**并输入精确大写 `YES` 后点击执行；后端依次强制校验登录会话、`YES` 文本、二级密码与一次性预览票据（默认 5 分钟 TTL、用后即焚防重放）后才真正分批调用上游删除接口。二级密码错误不会消耗预览票据，可修正后重试（连续失败 5 次锁定 1 分钟）。
 
 ### 桌面快捷方式（Windows 后台静默运行）与一键关闭
 

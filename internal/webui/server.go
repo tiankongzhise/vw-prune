@@ -64,6 +64,7 @@ type SecretsView struct {
 	HasClientSecret    bool   `json:"hasClientSecret"`
 	HasMasterPassword  bool   `json:"hasMasterPassword"`
 	WindowsCredSupport bool   `json:"windowsCredSupported"`
+	LegacyEnvPlaintext bool   `json:"legacyEnvPlaintext"`
 }
 
 // PreviewRequest is the JSON body for POST /api/web/preview.

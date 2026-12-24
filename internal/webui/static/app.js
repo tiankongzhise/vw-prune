@@ -20,12 +20,17 @@
   var mustChangePassword = false;
   var secondaryPasswordSet = false;
   var secretsView = null;
+  var lastStatus = null;
+
+  var currentView = 'workspace';
+  var currentSettingsTab = 'secrets';
 
   var currentPreviewId = null;
   var currentHard = false;
   var executing = false;
   var shuttingDown = false;
   var folderCatalog = [];
+  var foldersLoaded = false;
   var loadingFolders = false;
 
   function el(id) { return document.getElementById(id); }
@@ -36,6 +41,13 @@
 
   function show(id, visible) {
     el(id).classList.toggle('hidden', !visible);
+  }
+
+  function setChip(id, text, cls) {
+    var node = el(id);
+    if (!node) { return; }
+    node.textContent = text == null ? '-' : String(text);
+    node.className = 'chip' + (cls && cls !== 'plain' ? ' ' + cls : '') + (cls === 'plain' ? ' chip-plain' : '');
   }
 
   function clearNode(node) {
@@ -103,13 +115,21 @@
     showLogin('登录会话已失效，请重新输入登录密码。');
   }
 
-  function hideSensitiveUI() {
-    resetPreview();
+  function resetFolderCatalogState() {
     folderCatalog = [];
+    foldersLoaded = false;
     clearNode(el('folders-catalog-body'));
     show('folders-catalog-wrap', false);
     show('folder-filter', false);
+    setText('folders-catalog-msg', '点击「加载 / 刷新我的文件夹列表」从 Vaultwarden 只读同步并解密文件夹。');
+  }
+
+  function hideSensitiveUI() {
+    resetPreview();
+    resetFolderCatalogState();
+    lastStatus = null;
     show('app-body', false);
+    show('main-nav', false);
     show('force-change-card', false);
     show('btn-logout', false);
   }
@@ -125,6 +145,7 @@
   function showForceChange() {
     show('login-card', false);
     show('app-body', false);
+    show('main-nav', false);
     show('force-change-card', true);
     show('btn-logout', true);
     clearInput('force-old-password');
@@ -134,14 +155,59 @@
     if (el('force-old-password')) { el('force-old-password').focus(); }
   }
 
+  function showView(name) {
+    currentView = name === 'settings' ? 'settings' : 'workspace';
+    var isSettings = currentView === 'settings';
+    show('view-workspace', !isSettings);
+    show('view-settings', isSettings);
+    el('nav-workspace').classList.toggle('active', !isSettings);
+    el('nav-settings').classList.toggle('active', isSettings);
+    if (isSettings) {
+      showSettingsTab(currentSettingsTab);
+    } else {
+      maybeAutoLoadFolders();
+    }
+  }
+
+  function showSettingsTab(tab) {
+    if (tab !== 'login' && tab !== 'secondary') { tab = 'secrets'; }
+    currentSettingsTab = tab;
+    show('settings-panel-secrets', tab === 'secrets');
+    show('settings-panel-login', tab === 'login');
+    show('settings-panel-secondary', tab === 'secondary');
+    el('tab-secrets').classList.toggle('active', tab === 'secrets');
+    el('tab-login').classList.toggle('active', tab === 'login');
+    el('tab-secondary').classList.toggle('active', tab === 'secondary');
+    if (tab === 'secrets') {
+      loadSecrets();
+    } else if (tab === 'secondary') {
+      renderSecondaryStatus();
+    }
+  }
+
+  function openSettings(tab) {
+    if (tab === 'login' || tab === 'secondary' || tab === 'secrets') {
+      currentSettingsTab = tab;
+    }
+    showView('settings');
+  }
+
+  function maybeAutoLoadFolders() {
+    if (shuttingDown || !authToken || loadingFolders || foldersLoaded) { return; }
+    if (lastStatus && lastStatus.credentialFound) {
+      loadFolderCatalog();
+    }
+  }
+
   async function showApp() {
     show('login-card', false);
     show('force-change-card', false);
     show('app-body', true);
+    show('main-nav', true);
     show('btn-logout', true);
     clearInput('login-password');
+    showView('workspace');
     await loadStatus();
-    await loadSecrets();
   }
 
   async function checkAuthState() {
@@ -150,6 +216,7 @@
       setText('status-msg', '请从终端访问 URL 的 #token= 参数提供会话令牌。');
       show('login-card', false);
       show('app-body', false);
+      show('main-nav', false);
       return;
     }
     try {
@@ -272,24 +339,41 @@
     setText('status-msg', '正在读取状态...');
     try {
       var st = await apiFetch('/api/web/status', 'GET');
-      setText('status-host', maskOrDash(st.host));
-      setText('status-env', st.envLoaded ? '已加载（VW_PRUNE_ENC_KEY 就绪）' : '未加载或无效');
-      var modeText = '尚未保存';
+      lastStatus = st;
+
+      setChip('chip-cred', st.credentialFound ? '已就绪' : '未配置', st.credentialFound ? 'ok' : 'warn');
+
+      var storageText = '-';
+      var storageCls = 'warn';
       if (st.storageMode === 'windows_cred') {
-        modeText = 'Windows 凭据管理器（主密码）+ 本地 SQLite 加密（client_secret）';
+        storageText = 'Windows 凭据 + SQLite 加密';
+        storageCls = 'ok';
       } else if (st.storageMode === 'sqlite') {
-        modeText = '本地 SQLite（AES-256-GCM 加密，密钥来自 .env）';
+        storageText = 'SQLite 加密';
+        storageCls = 'ok';
+      } else if (st.storageMode === 'env_legacy') {
+        storageText = '旧版 .env 回退';
+        storageCls = 'warn';
       }
-      setText('status-storage', modeText);
-      setText('status-target', maskOrDash(st.targetName));
-      setText('status-cred', st.credentialFound ? '已配置并就绪（不回显明文）' : '未配置或读取失败');
-      setText('status-email', maskOrDash(st.maskedEmail));
+      setChip('chip-storage', storageText, storageCls);
+
       secondaryPasswordSet = !!st.secondaryPasswordSet;
-      setText('status-secondary', secondaryPasswordSet ? '已设置' : '尚未设置（执行删除前必须设置）');
+      setChip('chip-secondary', secondaryPasswordSet ? '已设置' : '未设置', secondaryPasswordSet ? 'ok' : 'warn');
+      setChip('chip-host', maskOrDash(st.host), 'plain');
+
       renderSecondaryStatus();
+      setText('sec-state-env', st.envLoaded ? 'VW_PRUNE_ENC_KEY 已就绪（.env）' : '未加载或无效');
+
+      if (!st.credentialFound) {
+        show('setup-cta', true);
+        setText('setup-cta-text', st.message || '尚未完成机密信息配置，无法同步仓库。');
+        setText('folders-catalog-msg', '请先前往「设置 → 机密信息」完成配置，再加载当前仓库的文件夹列表。');
+      } else {
+        show('setup-cta', false);
+      }
       setText('status-msg', st.message || '');
-      if (st.credentialFound && folderCatalog.length === 0 && !loadingFolders) {
-        loadFolderCatalog();
+      if (currentView === 'workspace') {
+        maybeAutoLoadFolders();
       }
     } catch (err) {
       setText('status-msg', '状态读取失败：' + err.message);
@@ -305,6 +389,9 @@
       node.textContent = '当前状态：尚未设置二级密码——执行任何删除操作前必须先在此设置。';
       node.className = 'secondary-state warn-text';
     }
+    setChip('chip-secondary', secondaryPasswordSet ? '已设置' : '未设置', secondaryPasswordSet ? 'ok' : 'warn');
+    var showCta = !!(lastStatus && lastStatus.credentialFound) && !secondaryPasswordSet;
+    show('secondary-cta', showCta);
   }
 
   function selectedStorageMode() {
@@ -318,6 +405,25 @@
     el('mode-sqlite').checked = !isWin;
   }
 
+  function updateStorageModeUI() {
+    var mode = selectedStorageMode();
+    var isWin = mode === 'windows_cred';
+    show('target-name-row', isWin);
+    if (isWin) {
+      setText('storage-mode-hint',
+        'Windows 凭据模式：主密码写入下方 TargetName 对应的 Windows 通用凭据（UserName=账号邮箱，CredentialBlob 以 UTF-16LE 保存主密码），SQLite 不保存主密码。主密码留空表示复用该 TargetName 下已有凭据（不会覆盖）；填写则写入/更新该凭据。client_secret 仍用 .env 密钥加密存入 SQLite。');
+      el('sec-master-password').placeholder = '留空 = 复用该 TargetName 下已有凭据；填写 = 写入/更新凭据';
+    } else {
+      setText('storage-mode-hint',
+        'SQLite 模式：主密码与 client_secret 都用 .env 中的 VW_PRUNE_ENC_KEY 以 AES-256-GCM 加密后存入 vw-prune.db；SQLite 中不保存这两个字段的明文。');
+      if (secretsView && secretsView.hasMasterPassword && secretsView.storageMode === 'sqlite') {
+        el('sec-master-password').placeholder = '已保存（留空保持不变）';
+      } else {
+        el('sec-master-password').placeholder = '尚未保存（首次请填写）';
+      }
+    }
+  }
+
   async function loadSecrets() {
     if (shuttingDown || !authToken) { return; }
     try {
@@ -329,25 +435,40 @@
       el('sec-client-id').value = view.clientId || '';
       el('sec-email').value = view.email || '';
       el('sec-target-name').value = view.targetName || '';
-      setStorageMode(view.storageMode === 'windows_cred' ? 'windows_cred' : 'sqlite');
       el('sec-client-secret').value = '';
       el('sec-master-password').value = '';
       el('sec-client-secret').placeholder = view.hasClientSecret
-        ? '已保存 client_secret（留空保持不变）'
-        : '尚未保存 client_secret';
-      el('sec-master-password').placeholder = view.hasMasterPassword
-        ? '已保存主密码（留空保持不变）'
-        : '尚未保存主密码（首次保存请填写；Windows 凭据模式可留空复用已有凭据）';
+        ? '已保存（留空保持不变）'
+        : '尚未保存（首次请填写）';
+
       if (view.windowsCredSupported === false) {
         el('mode-windows').disabled = true;
-        if (selectedStorageMode() === 'windows_cred') {
-          setStorageMode('sqlite');
+        setStorageMode('sqlite');
+      } else {
+        el('mode-windows').disabled = false;
+        setStorageMode(view.storageMode === 'windows_cred' ? 'windows_cred' : 'sqlite');
+      }
+      updateStorageModeUI();
+
+      setText('sec-state-cred', view.host ? ('已配置' + (view.email ? '（' + view.email + '）' : '')) : '尚未配置');
+      setText('sec-state-client', view.hasClientSecret ? '已保存（AES-256-GCM 密文，存 SQLite）' : '未保存');
+      if (view.hasMasterPassword) {
+        if (view.storageMode === 'windows_cred') {
+          setText('sec-state-master', '已保存（Windows 凭据管理器' + (view.targetName ? '：' + view.targetName : '') + '）');
+        } else {
+          setText('sec-state-master', '已保存（AES-256-GCM 密文，存 SQLite）');
         }
+      } else {
+        setText('sec-state-master', '未保存');
+      }
+      show('legacy-env-warning', !!view.legacyEnvPlaintext);
+
+      if (view.windowsCredSupported === false) {
         setText('secrets-msg', '当前系统不支持写入 Windows 凭据管理器，仅可使用本地 SQLite 加密存储。');
       } else if (!view.host) {
-        setText('secrets-msg', '尚未配置机密信息，请填写下方表单并保存。');
+        setText('secrets-msg', '尚未保存连接配置与机密信息。');
       } else {
-        setText('secrets-msg', '已读取非敏感字段（机密字段不会回显）。');
+        setText('secrets-msg', '已读取已保存的非敏感配置（机密字段不会回显）。');
       }
     } catch (err) {
       setText('secrets-msg', '读取机密配置失败：' + err.message);
@@ -395,10 +516,19 @@
       clearInput('sec-client-secret');
       clearInput('sec-master-password');
       secretsView = view;
-      setText('secrets-msg', '机密配置已保存并加密落盘（界面不回显任何机密）。');
+      resetFolderCatalogState();
       await loadSecrets();
-      setText('secrets-msg', '机密配置已保存并加密落盘（界面不回显任何机密）。');
       await loadStatus();
+      var savedMsg;
+      if (mode === 'windows_cred') {
+        savedMsg = '已保存：连接配置（明文）与 client_secret 密文存入 SQLite；主密码已写入 Windows 凭据管理器（TargetName=' + targetName + '），SQLite 未保存主密码。';
+      } else {
+        savedMsg = '已保存：连接配置（明文）存入 SQLite；client_secret 与主密码均已用 .env 密钥加密（AES-256-GCM）存入 SQLite。';
+      }
+      if (view.legacyEnvPlaintext) {
+        savedMsg += ' 提示：.env 中仍保留旧版明文机密字段，确认保存成功后建议手动删除。';
+      }
+      setText('secrets-msg', savedMsg);
     } catch (err) {
       setText('secrets-msg', '保存失败：' + err.message);
     } finally {
@@ -462,8 +592,8 @@
       });
       secondaryPasswordSet = true;
       renderSecondaryStatus();
-      setText('sp-msg', '二级密码已保存（仅保存 PBKDF2-SHA256 哈希）。');
       await loadStatus();
+      setText('sp-msg', '二级密码已保存（仅保存 PBKDF2-SHA256 哈希）。');
     } catch (err) {
       setText('sp-msg', '保存失败：' + err.message);
     } finally {
@@ -524,12 +654,13 @@
     try {
       var data = await apiFetch('/api/web/folders', 'POST', {});
       folderCatalog = Array.isArray(data.folders) ? data.folders : [];
+      foldersLoaded = true;
       show('folders-catalog-wrap', true);
       show('folder-filter', true);
       setText('folders-catalog-msg', folderCatalog.length === 0 ? '当前仓库中没有个人文件夹。' : '文件夹列表已加载（仅显示在本地浏览器内存中）。点击右侧「填入」或「预览」即可选择目标：');
       renderFolderCatalog();
     } catch (err) {
-      setText('folders-catalog-msg', '文件夹列表加载失败：' + err.message + '（请检查机密配置，或手动在下方输入路径）');
+      setText('folders-catalog-msg', '文件夹列表加载失败：' + err.message + '（请检查「设置 → 机密信息」中的配置，或手动输入路径）');
     } finally {
       loadingFolders = false;
       el('btn-load-folders').disabled = false;
@@ -565,20 +696,19 @@
 
   function showServiceClosed() {
     currentPreviewId = null;
-    folderCatalog = [];
     authToken = '';
+    lastStatus = null;
     clearAllSensitiveInputs();
     el('target').value = '';
     el('folder-filter').value = '';
     clearNode(el('folders-list'));
     clearNode(el('ciphers-body'));
-    clearNode(el('folders-catalog-body'));
-    show('folders-catalog-wrap', false);
-    show('folder-filter', false);
+    resetFolderCatalogState();
     show('token-panel', false);
     show('login-card', false);
     show('force-change-card', false);
     show('app-body', false);
+    show('main-nav', false);
     show('btn-logout', false);
     show('closed-card', true);
   }
@@ -709,9 +839,10 @@
     } catch (err) {
       if (err.code === 'bad_secondary_password' || err.code === 'secondary_password_not_set' || err.code === 'too_many_attempts') {
         // Preview ticket was NOT consumed server-side; let the user retry after fixing.
-        setText('preview-msg', '未执行删除：' + err.message + (err.code === 'secondary_password_not_set' ? '（请先在上方「安全设置」中设置二级密码）' : ''));
+        setText('preview-msg', '未执行删除：' + err.message + (err.code === 'secondary_password_not_set' ? '（请先在「设置 → 二级密码」中设置二级密码）' : ''));
         if (err.code === 'secondary_password_not_set') {
-          el('security-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+          openSettings('secondary');
+          setText('sp-msg', '执行删除前请先设置二级密码。');
         }
       } else {
         var partial = '';
@@ -742,8 +873,23 @@
   el('btn-force-logout').addEventListener('click', doLogout);
   el('btn-save-secrets').addEventListener('click', saveSecrets);
   el('btn-reload-secrets').addEventListener('click', loadSecrets);
+  el('mode-sqlite').addEventListener('change', updateStorageModeUI);
+  el('mode-windows').addEventListener('change', updateStorageModeUI);
   el('btn-change-login-password').addEventListener('click', changeLoginPassword);
   el('btn-save-secondary').addEventListener('click', saveSecondaryPassword);
+  el('nav-workspace').addEventListener('click', function () {
+    if (shuttingDown) { return; }
+    showView('workspace');
+  });
+  el('nav-settings').addEventListener('click', function () {
+    if (shuttingDown) { return; }
+    openSettings(currentSettingsTab);
+  });
+  el('tab-secrets').addEventListener('click', function () { showSettingsTab('secrets'); });
+  el('tab-login').addEventListener('click', function () { showSettingsTab('login'); });
+  el('tab-secondary').addEventListener('click', function () { showSettingsTab('secondary'); });
+  el('btn-goto-secrets').addEventListener('click', function () { openSettings('secrets'); });
+  el('btn-goto-secondary').addEventListener('click', function () { openSettings('secondary'); });
   el('hard').addEventListener('change', function () {
     show('mode-warning', el('hard').checked);
     if (currentPreviewId) {

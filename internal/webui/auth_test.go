@@ -466,6 +466,10 @@ func TestStaticUIAuthElementsAndNoUnsafeDOMOrStorage(t *testing.T) {
 		"login-card", "force-change-card", "secrets-card", "security-card",
 		"secondary-password-input", "mode-sqlite", "mode-windows", "sec-target-name",
 		"btn-login", "btn-force-change", "btn-save-secrets", "btn-save-secondary",
+		"main-nav", "view-workspace", "view-settings",
+		"nav-workspace", "nav-settings", "tab-secrets", "tab-login", "tab-secondary",
+		"settings-panel-secrets", "settings-panel-login", "settings-panel-secondary",
+		"legacy-env-warning",
 	} {
 		if !strings.Contains(html, `id="`+id+`"`) {
 			t.Fatalf("index.html missing element id=%q", id)

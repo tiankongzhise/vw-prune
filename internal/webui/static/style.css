@@ -372,5 +372,282 @@ th {
 }
 
 .hidden {
-  display: none;
+  display: none !important;
+}
+
+/* ---------- Top navigation ---------- */
+.main-nav {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-left: auto;
+  align-self: center;
+}
+
+button.nav-btn {
+  background: transparent;
+  color: #334155;
+  border: 1px solid transparent;
+  padding: 7px 14px;
+  font-weight: 600;
+}
+
+button.nav-btn:hover {
+  background: #e2e8f0;
+}
+
+button.nav-btn.active {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+
+/* ---------- Workspace status strip ---------- */
+.status-strip-card {
+  padding: 14px 18px;
+}
+
+.status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+}
+
+.status-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.status-label {
+  color: #52606d;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.chip {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #e2e8f0;
+  color: #1e293b;
+  white-space: nowrap;
+}
+
+.chip.ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.chip.warn {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.chip.bad {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.chip.chip-plain {
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  font-weight: 500;
+  font-size: 13px;
+  color: #1f2933;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+
+.status-refresh {
+  margin-left: auto;
+}
+
+.status-line {
+  margin: 8px 0 0;
+}
+
+.cta-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #fcd34d;
+  border-radius: 8px;
+  background: #fffbeb;
+  font-size: 13px;
+  color: #78350f;
+}
+
+.cta-box-soft {
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+}
+
+/* ---------- Settings tabs ---------- */
+.settings-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+button.tab-btn {
+  background: #e2e8f0;
+  color: #1e293b;
+  font-weight: 600;
+}
+
+button.tab-btn:hover:not(.active) {
+  background: #cbd5e1;
+}
+
+button.tab-btn.active {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+
+/* ---------- Settings: secrets ---------- */
+.saved-state-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  padding: 12px 14px;
+  margin: 10px 0 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.saved-state-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.saved-state-label {
+  font-size: 12px;
+  color: #52606d;
+}
+
+.saved-state-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1f2933;
+  word-break: break-word;
+}
+
+.storage-help {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.storage-help summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e40af;
+}
+
+.storage-table {
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+
+.storage-table th,
+.storage-table td {
+  padding: 6px 8px;
+  vertical-align: top;
+}
+
+.storage-table th {
+  position: static;
+}
+
+.legacy-warn {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid #fcd34d;
+  border-radius: 6px;
+  background: #fffbeb;
+  color: #78350f;
+  font-size: 12.5px;
+}
+
+.form-section {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px 14px 6px;
+  margin: 0 0 14px;
+  background: #f8fafc;
+}
+
+.form-section legend {
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.field-note {
+  margin: -2px 0 10px 192px;
+  color: #52606d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.storage-mode {
+  margin: 10px 0 10px;
+  background: #ffffff;
+}
+
+#storage-mode-hint {
+  margin-left: 0;
+}
+
+button.btn-xs {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .header {
+    flex-wrap: wrap;
+  }
+
+  .main-nav {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .saved-state-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .form-grid {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+
+  .field-note {
+    margin-left: 0;
+  }
+
+  .status-refresh {
+    margin-left: 0;
+  }
 }

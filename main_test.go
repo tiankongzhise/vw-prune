@@ -513,6 +513,20 @@ func TestVaultSessionSecretsStorageModes(t *testing.T) {
 		t.Fatalf("GetSecrets mismatch: %+v err=%v", gotView, err)
 	}
 
+	// 1b. Fresh session (simulating restart) must reload and decrypt both secrets
+	// from SQLite in sqlite mode, and status must report credentials ready.
+	sessionSQLite := &vaultSession{envPath: envPath, dbPath: dbPath, readCred: readCred, writeCred: writeCred}
+	defer sessionSQLite.close()
+	if err := sessionSQLite.ensureSecretsLoaded(); err != nil {
+		t.Fatalf("reload sqlite secrets failed: %v", err)
+	}
+	if sessionSQLite.secrets.MasterPassword != fv.Password || sessionSQLite.secrets.ClientSecret != fv.ClientSecret {
+		t.Fatal("resolved sqlite secrets mismatch after reload")
+	}
+	if st := sessionSQLite.status(ctx); !st.CredentialFound {
+		t.Fatalf("status should report credentials ready after sqlite reload: %+v", st)
+	}
+
 	// 2. windows_cred mode requires explicit TargetName.
 	if _, err := session.SaveSecrets(ctx, webui.SecretsInput{
 		Host: fv.Server.URL, ClientID: fv.ClientID, Email: fv.Email,

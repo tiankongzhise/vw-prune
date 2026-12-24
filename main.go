@@ -190,6 +190,7 @@ func (s *vaultSession) ensureSecretsLoadedLocked(cfg *config.Config) error {
 		sec.Email = strings.TrimSpace(row.Email)
 		sec.StorageMode = row.StorageMode
 		sec.TargetName = strings.TrimSpace(row.TargetName)
+		sec.MasterPassword = row.MasterPassword
 		if sec.Host == "" {
 			sec.Host = cfg.Host
 		}
@@ -331,11 +332,11 @@ func (s *vaultSession) status(ctx context.Context) webui.StatusResponse {
 	st.MaskedEmail = cred.MaskEmail(s.secrets.Email)
 	switch s.secrets.StorageMode {
 	case store.StorageModeWindowsCred:
-		st.Message = fmt.Sprintf("凭据已在内存中就绪：主密码来自 Windows 凭据管理器（TargetName=%s），client_secret 以 .env 密钥加密存储于本地 SQLite（均未回显明文）。", s.secrets.TargetName)
+		st.Message = fmt.Sprintf("凭据已在内存中就绪：主密码来自 Windows 凭据管理器（TargetName=%s）；client_secret 以 .env 密钥 AES-256-GCM 加密存于本地 SQLite（均未回显明文）。", s.secrets.TargetName)
 	case store.StorageModeSQLite:
-		st.Message = "凭据已在内存中就绪：机密来自本地 SQLite（使用 .env 中 VW_PRUNE_ENC_KEY 以 AES-256-GCM 加密存储，未回显明文）。"
+		st.Message = "凭据已在内存中就绪：主密码与 client_secret 均以 .env 密钥 AES-256-GCM 加密存于本地 SQLite（未回显明文）。"
 	default:
-		st.Message = "凭据已在内存中就绪（旧版 .env + Windows 凭据管理器模式，未回显明文）。"
+		st.Message = "凭据已在内存中就绪（旧版 .env + Windows 凭据管理器回退模式，未回显明文）。"
 	}
 	return st
 }
@@ -362,6 +363,7 @@ func (s *vaultSession) GetSecrets(ctx context.Context) (webui.SecretsView, error
 		TargetName:         cfg.TargetName,
 		HasClientSecret:    cfg.ClientSecret != "",
 		WindowsCredSupport: runtime.GOOS == "windows",
+		LegacyEnvPlaintext: cfg.ClientSecret != "" || cfg.TargetName != "",
 	}
 	row, err := s.st.LoadCredentialConfig(cfg.EncKey)
 	if err != nil {
@@ -458,7 +460,7 @@ func (s *vaultSession) SaveSecrets(ctx context.Context, in webui.SecretsInput) (
 			case s.secrets != nil && s.secrets.MasterPassword != "" && (existing == nil || existing.StorageMode == store.StorageModeSQLite):
 				masterPassword = s.secrets.MasterPassword
 			default:
-				return webui.SecretsView{}, errors.New("首次以 SQLite 加密存储保存时请填写主密码（master password）")
+				return webui.SecretsView{}, errors.New("切换为 SQLite 加密存储时请填写主密码（原 Windows 凭据中的主密码不会自动迁移）")
 			}
 		}
 	case store.StorageModeWindowsCred:
@@ -540,6 +542,7 @@ func (s *vaultSession) SaveSecrets(ctx context.Context, in webui.SecretsInput) (
 		HasClientSecret:    clientSecret != "",
 		HasMasterPassword:  masterPassword != "",
 		WindowsCredSupport: runtime.GOOS == "windows",
+		LegacyEnvPlaintext: cfg.ClientSecret != "" || cfg.TargetName != "",
 	}, nil
 }
 
