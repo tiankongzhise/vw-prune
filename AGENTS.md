@@ -7,7 +7,7 @@
 - **目标**：纯 Go、单一静态二进制工具 `vw-prune`，不依赖任何外部 CLI（禁止调用 `bw`、`openssl`、`curl` 等外部进程）。同时支持 **CLI 与内嵌 WebUI** 两种操作入口。
 - **功能**：获取 `access_token` -> 拉取 Vaultwarden 数据 -> 本地解密个人文件夹名与条目名 -> 按路径前缀/正则级联匹配 -> 批量软删除（进回收站）或硬删除。用户既能在终端用参数完成，也能在 WebUI 页面中完成预览与确认删除。
 - **非目标（不要实现）**：组织密钥体系 / RSA 私钥、附件、TOTP、完整客户端同步协议；**不要做复杂的 SPA 前端框架或后台常驻多用户服务**。组织 Cipher（`organizationId != nil`）无法用个人 `UserKey` 解密名称时，计入 `skippedOrgCount` 并跳过删除。
-- **当前阶段**：核心 Go 代码、CLI、内嵌 WebUI、V1/V2 加解密适配与 GitHub Actions CI **均已实现**。后续修改请保持既有安全边界与测试覆盖。
+- **当前阶段**：核心 Go 代码、CLI、内嵌 WebUI、V1/V2 加解密适配与 GitHub Actions CI **均已实现**。本分支新增 WebUI 登录认证（默认密码 `admin` 强制改密）、SQLite 加密机密存储、可选 Windows 凭据写入（`CredWriteW` + TargetName）与删除二级密码确认；后续修改请保持既有安全边界与测试覆盖。
 
 ## 2. 依赖与技术红线
 
@@ -15,9 +15,10 @@
 - **允许的依赖**：
   - 标准库（如 `crypto/aes`、`crypto/cipher`、`crypto/hmac`、`crypto/sha256`、`crypto/rand`、`crypto/subtle`、`embed`、`encoding/base64`、`encoding/hex`、`encoding/json`、`encoding/binary`、`net/http`、`net/url`、`strings`、`sort`、`regexp`、`syscall`、`unsafe` 等）。
   - 仅 `golang.org/x/crypto` 下的 `pbkdf2`、`argon2`、`hkdf`、`chacha20poly1305`（以及间接引入的 `golang.org/x/sys` 传递依赖）。
+  - **纯 Go SQLite 驱动 `modernc.org/sqlite`**（锁定 v1.34.x 以兼容 Go 1.22；禁止引入需要 CGO 的 `mattn/go-sqlite3`，必须保持 `CGO_ENABLED=0` 可编译与跨平台交叉编译）。
 - **WebUI 也不引外部框架与前端依赖**：只用标准库 `net/http` + `//go:embed`；前端只用原生 HTML/CSS/Vanilla JS，禁止 Gin/Echo/Fiber 等第三方 Web 框架，禁止 Node/npm 构建链，禁止引用公网 CDN 脚本/样式。
-- **不要**为读取 Windows 凭据引入 `go-keyring`、WMI 封装库或 PowerShell 子进程。使用标准库 `syscall.NewLazyDLL("advapi32.dll")` 调用 `CredReadW` 与 `CredFree`（CRED_TYPE_GENERIC = 1），用完必须调用 `CredFree`。
-- Windows 上 `cmdkey` 写入的通用凭据 `CredentialBlob` 是 **UTF-16LE** 字节（可能带末尾 `\x00\x00`）：读取后去除末尾 NUL，按 UTF-16LE 解码为字符串；若长度为奇数或解码异常可回退 UTF-8 处理。`UserName` 即 `email`，Blob 解码结果即 `masterPassword`。
+- **不要**为读写 Windows 凭据引入 `go-keyring`、WMI 封装库或 PowerShell 子进程。使用标准库 `syscall.NewLazyDLL("advapi32.dll")` 调用 `CredReadW`、`CredWriteW` 与 `CredFree`（CRED_TYPE_GENERIC = 1），`CredReadW` 返回的指针用完必须调用 `CredFree`。
+- Windows 上 `cmdkey` / `CredWriteW` 写入的通用凭据 `CredentialBlob` 是 **UTF-16LE** 字节（可能带末尾 `\x00\x00`）：读取后去除末尾 NUL，按 UTF-16LE 解码为字符串；若长度为奇数或解码异常可回退 UTF-8 处理。`UserName` 即 `email`，Blob 解码结果即 `masterPassword`。`CredWriteW` 写入时使用 `Persist=CRED_PERSIST_LOCAL_MACHINE(2)`、UTF-16LE 编码且不超过 2560 字节。
 
 ## 3. 密码学实现要点与踩坑防范
 
@@ -150,18 +151,31 @@ type SyncCipher struct {
 - 禁止把 token、密码、条目名称写入 `localStorage` / `sessionStorage` / Cookie / URL 参数。
 - 若前端提供手动输入邮箱/主密码覆盖能力：使用 `<input type="password" autocomplete="off">`，提交后清空输入框，且后端**永不**在响应中回传密码字段。
 
+### 6.5 WebUI 登录、强制改密、机密填写与二级密码（本分支形态）
+
+- **双层令牌**：`X-VW-Token`（启动时 URL fragment 传递的本机会话令牌，所有 `/api/web/*` 必须校验）+ 登录后的 `X-Auth-Token`（仅存前端 JS 闭包内存，禁止写入 Cookie/localStorage/sessionStorage/URL）。仅 `/api/web/login` 与 `/api/web/auth/state` 不要求 `X-Auth-Token`；`/api/web/auth/password` 与 `/api/web/auth/logout` 允许 `mustChange` 会话调用；`/api/web/shutdown` 允许已登录的 `mustChange` 会话调用；其余接口在 `mustChange=true` 时一律返回 `403 {"code":"must_change_password"}`。
+- **默认密码 `admin` 与强制改密**：`internal/store` 首次打开 SQLite 时写入 `admin` 的 PBKDF2-SHA256（600000 次迭代、16B 随机盐）哈希并置 `must_change_password=1`。即使该标记被清除，只要登录密码等于 `admin`，`VerifyLoginPassword` 仍强制返回 `mustChange=true` 并重新置位。改密要求新密码 ≥ 8 字符、不能为 `admin`、不能与旧密码相同；改密成功后保留当前会话并撤销其他全部会话。
+- **机密保存**：`GET /api/web/secrets` 仅返回非敏感字段与 `hasClientSecret`/`hasMasterPassword` 等布尔标记；`POST /api/web/secrets` 接收 `host/grantType/scope/clientId/clientSecret/email/masterPassword/storageMode/targetName`，响应绝不回显机密。`storageMode=windows_cred` 时服务端强制要求非空 `targetName`；填写主密码则 `CredWriteW` 写入/更新，留空则读取并复用该 TargetName 下已有凭据（校验 UserName 与邮箱一致，不覆盖）。该模式下主密码**绝不写入 SQLite**，`client_secret` 仍以 `.env` 密钥 AES-256-GCM 加密存 SQLite。
+- **二级密码**：`POST /api/web/secondary-password` 设置/修改（已有二级密码时必须校验旧二级密码；新密码 ≥ 8 字符且不能为 `admin`）。`POST /api/web/execute` 在 `confirmText=="YES"` 校验之后、**消耗一次性预览票据之前**校验二级密码：未设置返回 `403 code=secondary_password_not_set`，错误返回 `403 code=bad_secondary_password` 且不作废票据，连续 5 次失败锁定 1 分钟返回 `429`。CLI 真实删除同样必须校验二级密码（`--secondary-password` / `VW_PRUNE_SECONDARY_PASSWORD` / 终端交互输入），Dry-Run 只读预览不需要二级密码。
+- **防爆破限流**：登录与二级密码均按客户端 IP 统计失败次数，1 分钟内 5 次失败后锁定 1 分钟返回 `429 too_many_attempts`。
+
 ## 7. 机密信息与凭据安全（最高优先级红线）
 
-本地 `.env` 键：`host`、`client_id`、`client_secret`、`scope`、`grant_type`、`target_name`。
-其中 `target_name` 指向 Windows 凭据管理器 Generic Credential（`UserName` = `email`，`CredentialBlob` = `masterPassword`）。
+### 7.1 密钥放置决策（已定方案）
+
+- `.env` 主键为 **`VW_PRUNE_ENC_KEY`**（本地 256 位随机加密密钥，推荐留空由首次 `--web` 自动生成并写回，权限 `0600`，永不打印）。也可接受 64 位 hex、32 字节 base64 或口令字符串（SHA-256 域分离派生 32 字节）。
+- 机密（主密码、`client_secret`）使用 `VW_PRUNE_ENC_KEY` 以 **AES-256-GCM**（随机 96 位 nonce，AAD 分别绑定 `vw-prune:sqlite:master_password:v1` / `vw-prune:sqlite:client_secret:v1`）加密后存入本地 SQLite `credentials_config` 表。**密钥绝不存入 SQLite，也不由登录密码或二级密码派生**（理由：密钥与密文分离、256 位随机密钥抗离线爆破、改密无需重加密、CLI 可独立解密、二级密码职责单一可独立轮换）。
+- `VW_PRUNE_ENC_KEY` 丢失后 SQLite 机密不可恢复，只能重新在 WebUI 填写；`.env` 与 `*.db` 均必须被 `.gitignore` 忽略。
+- `.env` 中的 `host`、`client_id`、`client_secret`、`scope`、`grant_type`、`target_name` 仅作为旧版回退保留（可选，不再必填）。
 
 **必须遵守：**
 
-- **永不回显机密**：`client_secret`、`masterPassword`（含其在 CredentialBlob 中的编码）、`access_token`、派生出的 `masterKey`/`encKey`/`macKey`/`userKey` 等，一律不得打印到 stdout/stderr、日志、错误信息、调试 `fmt.Printf`、`log.Printf`、`%v` 结构体转储、测试失败消息或 panic 堆栈自定义信息中。
+- **永不回显机密**：`client_secret`、`masterPassword`（含其在 CredentialBlob 中的编码）、`access_token`、派生出的 `masterKey`/`encKey`/`macKey`/`userKey`、登录密码、二级密码、`VW_PRUNE_ENC_KEY` 等，一律不得打印到 stdout/stderr、日志、错误信息、调试 `fmt.Printf`、`log.Printf`、`%v` 结构体转储、测试失败消息或 panic 堆栈自定义信息中。
 - **包括注释与提交**：不得在源码注释、README、测试 fixture、commit message 或 git 历史中写入任何真实机密。测试只用随机生成的假密钥与 `example.com` 邮箱。
-- **仅内存按需加载**：从 `.env` 与 Windows 凭据管理器读取机密后只在内存变量中使用；不写临时文件、不写缓存、不落盘；用完调用内建 `clear()`（Go 1.21+）清零密钥字节切片。注意 Go string 不可变，密码转 `[]byte` 后清理切片，减少字符串副本。
+- **仅内存按需加载**：从 `.env`、SQLite 与 Windows 凭据管理器读取机密后只在内存变量中使用；不写临时文件、不写缓存；用完调用内建 `clear()`（Go 1.21+）清零密钥字节切片。注意 Go string 不可变，密码转 `[]byte` 后清理切片，减少字符串副本。`vaultSession.close()` 必须清空 `secrets` 并关闭 SQLite。
+- **SQLite 中不得出现明文机密**：密码/二级密码仅存 PBKDF2-SHA256 哈希；主密码与 `client_secret` 仅存 AES-256-GCM 密文；`windows_cred` 模式下 `master_password_enc` 必须为空字符串。
 - **工具调用也禁止泄密**：AI 代理排查 `.env` 或 Windows 凭据时，只读取键名、目标名或长度等元数据；不得用 `cat .env`、`echo $client_secret`、打印完整 CredentialBlob 等方式把机密带入上下文或输出。
-- **`.gitignore`**：`.env` 必须保持被忽略；提交前运行 `git status` / `git check-ignore -v .env` 核对暂存区不含 `.env` 或任何本地凭据文件。
+- **`.gitignore`**：`.env`、`vw-prune.db*`、`*.db`、`*.sqlite*` 必须保持被忽略；提交前运行 `git status` / `git check-ignore -v .env` 核对暂存区不含 `.env` 或任何本地凭据/数据库文件。
 
 ## 8. HTTP 与测试要求
 
@@ -173,6 +187,7 @@ type SyncCipher struct {
   3. 级联前缀边界：`"work"` 命中 `"work"`、`"work/sub"`，不命中 `"workshop"`。
 - 补充建议测试：PKCS#7 非法填充拒绝、Argon2id 与 PBKDF2 派生长度、`SyncResp` JSON 字段映射（含 `folderId`/`deletedDate` 为 `null`）、500 分批边界（如 1001 个 ID 分为 500/500/1）、删除顺序（先 Cipher 后 Folder 且 Folder 深度降序，可用 `httptest.Server` 记录请求序列断言）。
 - **WebUI 接口测试（基于 `httptest` 直接测 handler）**：无 `X-VW-Token` 或错误 token 返回 `401`；`Origin` 跨域写请求被拒；`/api/web/preview` 在上游只读接口 mock 下返回正确匹配结果且**上游写请求计数为 0**；`/api/web/execute` 在 `confirmText != "YES"`、`previewId` 不存在/已过期/重复使用（重放）时均拒绝执行且上游写请求计数为 0；正常执行路径验证上游调用顺序（先 Cipher 后 Folder、深度降序、每批 ≤ 500）；响应 JSON 中不包含密码/token 字段；安全响应头（CSP、no-store、nosniff）存在。
+- **本分支新增必测项**：`internal/store` 默认 `admin` 强制改密与持久化、原始 SQLite 文件不含明文密码/主密码/`client_secret`、错误 `.env` 密钥无法解密且不泄密、二级密码生命周期；`internal/webui` 登录 401/强制改密 403、改密撤销其他会话、登录与二级密码限流、`windows_cred` 缺 TargetName 拒绝、机密接口响应不回显、二级密码未设置/错误/正确三态与票据不被错误尝试消耗、静态页面无 `innerHTML`/`localStorage`/`sessionStorage`/`document.cookie`；`main` 包验证 `.env` 密钥自动生成、SQLite 加密模式与 Windows 凭据模式（含留空复用已有凭据）、CLI 真实删除必须二级密码而 Dry-Run 不需要。
 - **严禁对真实生产 Vaultwarden 实例做真实删除测试**。集成测试使用 `httptest.NewServer` 模拟全部接口；提交前运行 `gofmt -l .` 与 `go test ./...` 确保通过。
 
 ## 9. CI 与 Git 协作约定（铁律）

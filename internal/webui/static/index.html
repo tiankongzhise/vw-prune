@@ -17,7 +17,10 @@
           <p class="subtitle">Vaultwarden / Bitwarden 文件夹级联匹配与批量清理（内嵌本地 WebUI）</p>
         </div>
       </div>
-      <button id="btn-shutdown" type="button" class="shutdown-btn" title="安全关闭本地后台服务并清空内存中的凭据">关闭服务</button>
+      <div class="header-actions">
+        <button id="btn-logout" type="button" class="secondary hidden" title="退出当前登录会话并清空页面中的敏感数据">退出登录</button>
+        <button id="btn-shutdown" type="button" class="shutdown-btn" title="安全关闭本地后台服务并清空内存中的凭据">关闭服务</button>
+      </div>
     </header>
 
     <section id="closed-card" class="card closed-card hidden">
@@ -25,8 +28,6 @@
       <p>后台服务已停止，内存中的密钥、凭据与预览缓存已清理。您现在可以关闭此浏览器标签页。</p>
       <p class="muted">如需再次使用，请双击桌面上的「vw-prune WebUI」快捷方式（或在终端重新运行 vw-prune）。</p>
     </section>
-
-    <div id="app-body">
 
     <section id="token-panel" class="card warn hidden">
       <h2>需要会话令牌</h2>
@@ -37,97 +38,233 @@
       </div>
     </section>
 
-    <section class="card">
-      <div class="section-title">
-        <h2>1. 运行环境与凭据状态</h2>
-        <button id="btn-refresh-status" type="button" class="secondary">刷新状态</button>
+    <section id="login-card" class="card auth-card hidden">
+      <h2>登录 vw-prune</h2>
+      <p class="muted">首次启动默认登录密码为 <strong>admin</strong>；使用默认密码登录后必须立即修改密码。登录状态仅保存在当前页面内存中。</p>
+      <div class="form-grid">
+        <label for="login-password">登录密码</label>
+        <input type="password" id="login-password" autocomplete="current-password" placeholder="输入 WebUI 登录密码">
       </div>
-      <dl class="status-grid">
-        <dt>服务地址</dt><dd id="status-host">加载中...</dd>
-        <dt>.env 配置</dt><dd id="status-env">-</dd>
-        <dt>Windows 凭据</dt><dd id="status-cred">-</dd>
-        <dt>账号邮箱</dt><dd id="status-email">-</dd>
-      </dl>
-      <p id="status-msg" class="muted" role="status"></p>
+      <div class="row">
+        <button id="btn-login" type="button" class="primary">登录</button>
+      </div>
+      <p id="login-msg" class="muted" role="status"></p>
     </section>
 
-    <section class="card">
-      <h2>2. 设置匹配条件并预览（Dry-Run）</h2>
+    <section id="force-change-card" class="card warn auth-card hidden">
+      <h2>请立即修改默认登录密码</h2>
+      <p>检测到当前登录密码仍为默认的 <strong>admin</strong>（或该账号被标记为必须修改密码）。在修改密码前，其他所有操作均被禁止。</p>
+      <div class="form-grid">
+        <label for="force-old-password">当前登录密码</label>
+        <input type="password" id="force-old-password" autocomplete="off" placeholder="当前密码（默认 admin）">
+      </div>
+      <div class="form-grid">
+        <label for="force-new-password">新登录密码</label>
+        <input type="password" id="force-new-password" autocomplete="new-password" placeholder="至少 8 个字符，不能为 admin">
+      </div>
+      <div class="form-grid">
+        <label for="force-confirm-password">确认新密码</label>
+        <input type="password" id="force-confirm-password" autocomplete="new-password" placeholder="再次输入新密码">
+      </div>
+      <div class="row">
+        <button id="btn-force-change" type="button" class="primary">修改密码并继续</button>
+        <button id="btn-force-logout" type="button" class="secondary">退出登录</button>
+      </div>
+      <p id="force-change-msg" class="muted" role="status"></p>
+    </section>
 
-      <div class="folder-browser">
-        <div class="folder-browser-bar">
-          <button id="btn-load-folders" type="button" class="secondary">加载 / 刷新我的文件夹列表</button>
-          <input type="text" id="folder-filter" class="folder-filter hidden" autocomplete="off" placeholder="输入关键字筛选文件夹（支持中文/英文/路径片段）">
+    <div id="app-body" class="hidden">
+
+      <section class="card">
+        <div class="section-title">
+          <h2>1. 运行环境与机密存储状态</h2>
+          <button id="btn-refresh-status" type="button" class="secondary">刷新状态</button>
         </div>
-        <p id="folders-catalog-msg" class="muted" role="status">正在准备加载当前仓库的文件夹列表…</p>
-        <div id="folders-catalog-wrap" class="hidden">
-          <p id="folders-catalog-summary" class="muted catalog-summary"></p>
-          <div class="folder-catalog-scroll">
-            <table>
-              <thead>
-                <tr><th>文件夹路径</th><th class="num-col">本级条目</th><th class="act-col">操作</th></tr>
-              </thead>
-              <tbody id="folders-catalog-body"></tbody>
-            </table>
+        <dl class="status-grid">
+          <dt>服务地址</dt><dd id="status-host">-</dd>
+          <dt>.env 加密密钥</dt><dd id="status-env">-</dd>
+          <dt>机密存储方式</dt><dd id="status-storage">-</dd>
+          <dt>凭据 TargetName</dt><dd id="status-target">-</dd>
+          <dt>机密就绪状态</dt><dd id="status-cred">-</dd>
+          <dt>账号邮箱</dt><dd id="status-email">-</dd>
+          <dt>二级密码</dt><dd id="status-secondary">-</dd>
+        </dl>
+        <p id="status-msg" class="muted" role="status"></p>
+      </section>
+
+      <section id="secrets-card" class="card">
+        <h2>2. 机密信息配置（WebUI 填写，不保存明文）</h2>
+        <p class="muted">在此填写的机密使用 <code>.env</code> 中的 <code>VW_PRUNE_ENC_KEY</code> 以 AES-256-GCM 加密后存入本地 SQLite；也可以选择把主密码写入 Windows 凭据管理器（必须明确指定 TargetName，UserName=账号邮箱，CredentialBlob 以 UTF-16LE 存主密码）。所有机密字段保存后永不回显。</p>
+        <div class="form-grid">
+          <label for="sec-host">Vaultwarden 地址（host）</label>
+          <input type="text" id="sec-host" autocomplete="off" placeholder="https://vault.example.com">
+        </div>
+        <div class="form-grid">
+          <label for="sec-grant">grant_type</label>
+          <input type="text" id="sec-grant" autocomplete="off" placeholder="client_credentials">
+        </div>
+        <div class="form-grid">
+          <label for="sec-scope">scope</label>
+          <input type="text" id="sec-scope" autocomplete="off" placeholder="api">
+        </div>
+        <div class="form-grid">
+          <label for="sec-client-id">client_id</label>
+          <input type="text" id="sec-client-id" autocomplete="off" placeholder="OAuth client_id">
+        </div>
+        <div class="form-grid">
+          <label for="sec-client-secret">client_secret</label>
+          <input type="password" id="sec-client-secret" autocomplete="off" placeholder="留空表示保持已保存的 client_secret">
+        </div>
+        <div class="form-grid">
+          <label for="sec-email">账号邮箱（email）</label>
+          <input type="text" id="sec-email" autocomplete="off" placeholder="you@example.com">
+        </div>
+        <div class="form-grid">
+          <label for="sec-master-password">主密码（master password）</label>
+          <input type="password" id="sec-master-password" autocomplete="off" placeholder="留空表示保持已保存的主密码 / 复用已有 Windows 凭据">
+        </div>
+
+        <fieldset class="storage-mode">
+          <legend>机密存储方式</legend>
+          <label class="radio-row"><input type="radio" name="storage-mode" id="mode-sqlite" value="sqlite" checked> 使用 .env 密钥加密后存入本地 SQLite（默认）</label>
+          <label class="radio-row"><input type="radio" name="storage-mode" id="mode-windows" value="windows_cred"> 将主密码存入 Windows 凭据管理器（需明确填写 TargetName；client_secret 仍用 .env 密钥加密存 SQLite）</label>
+        </fieldset>
+
+        <div class="form-grid">
+          <label for="sec-target-name">Windows 凭据 TargetName</label>
+          <input type="text" id="sec-target-name" autocomplete="off" placeholder="选择 Windows 凭据存储时必填，例如 vw-prune">
+        </div>
+        <p class="muted">Windows 凭据说明：填写新的 TargetName 并同时填写主密码会写入/更新该凭据；主密码留空则读取并复用该 TargetName 下已有凭据，不会覆盖已有凭据。</p>
+        <div class="row">
+          <button id="btn-save-secrets" type="button" class="primary">保存机密配置</button>
+          <button id="btn-reload-secrets" type="button" class="secondary">重新读取（仅非敏感字段）</button>
+        </div>
+        <p id="secrets-msg" class="muted" role="status"></p>
+      </section>
+
+      <section id="security-card" class="card">
+        <h2>3. 安全设置（登录密码与二级密码）</h2>
+
+        <h3>修改登录密码</h3>
+        <div class="form-grid">
+          <label for="cp-old">当前登录密码</label>
+          <input type="password" id="cp-old" autocomplete="off">
+        </div>
+        <div class="form-grid">
+          <label for="cp-new">新登录密码</label>
+          <input type="password" id="cp-new" autocomplete="new-password" placeholder="至少 8 个字符，不能为 admin">
+        </div>
+        <div class="form-grid">
+          <label for="cp-confirm">确认新登录密码</label>
+          <input type="password" id="cp-confirm" autocomplete="new-password">
+        </div>
+        <div class="row">
+          <button id="btn-change-login-password" type="button">修改登录密码</button>
+        </div>
+        <p id="cp-msg" class="muted" role="status"></p>
+
+        <h3>二级密码（执行删除操作时必须输入确认）</h3>
+        <p class="muted">二级密码独立于登录密码，仅以 PBKDF2-SHA256 哈希保存在本地 SQLite。每次执行删除（软删除或硬删除）都必须输入正确的二级密码；输错不会消耗预览票据，但连续错误会被暂时锁定。</p>
+        <p id="secondary-status" class="secondary-state">正在读取二级密码状态...</p>
+        <div class="form-grid">
+          <label for="sp-old">当前二级密码</label>
+          <input type="password" id="sp-old" autocomplete="off" placeholder="尚未设置时留空">
+        </div>
+        <div class="form-grid">
+          <label for="sp-new">新二级密码</label>
+          <input type="password" id="sp-new" autocomplete="new-password" placeholder="至少 8 个字符，不能为 admin">
+        </div>
+        <div class="form-grid">
+          <label for="sp-confirm">确认新二级密码</label>
+          <input type="password" id="sp-confirm" autocomplete="new-password">
+        </div>
+        <div class="row">
+          <button id="btn-save-secondary" type="button" class="primary">保存二级密码</button>
+        </div>
+        <p id="sp-msg" class="muted" role="status"></p>
+      </section>
+
+      <section class="card">
+        <h2>4. 设置匹配条件并预览（Dry-Run）</h2>
+
+        <div class="folder-browser">
+          <div class="folder-browser-bar">
+            <button id="btn-load-folders" type="button" class="secondary">加载 / 刷新我的文件夹列表</button>
+            <input type="text" id="folder-filter" class="folder-filter hidden" autocomplete="off" placeholder="输入关键字筛选文件夹（支持中文/英文/路径片段）">
+          </div>
+          <p id="folders-catalog-msg" class="muted" role="status">请先完成上方机密配置，再加载当前仓库的文件夹列表。</p>
+          <div id="folders-catalog-wrap" class="hidden">
+            <p id="folders-catalog-summary" class="muted catalog-summary"></p>
+            <div class="folder-catalog-scroll">
+              <table>
+                <thead>
+                  <tr><th>文件夹路径</th><th class="num-col">本级条目</th><th class="act-col">操作</th></tr>
+                </thead>
+                <tbody id="folders-catalog-body"></tbody>
+              </table>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div class="form-grid">
-        <label for="target">匹配目标（文件夹路径）</label>
-        <input type="text" id="target" autocomplete="off" placeholder="例如：工作/项目A/已归档">
-      </div>
-      <div class="form-grid">
-        <label for="mode">匹配方式</label>
-        <select id="mode">
-          <option value="prefix">路径前缀（级联包含 target/ 下的所有子文件夹）</option>
-          <option value="regex">文件夹路径正则表达式</option>
-        </select>
-      </div>
-      <div class="checkbox-row">
-        <label><input type="checkbox" id="include-deleted"> 包含已在回收站的条目（默认不包含）</label>
-      </div>
-      <div class="checkbox-row danger-check">
-        <label><input type="checkbox" id="hard"> 使用彻底硬删除（不可恢复；默认软删除进回收站）</label>
-      </div>
-      <p id="mode-warning" class="danger-text hidden">警告：当前选择了彻底硬删除，数据将永久移除且无法从回收站恢复！</p>
-      <div class="row">
-        <button id="btn-preview" type="button" class="primary">生成预览（Dry-Run，只读）</button>
-      </div>
-      <p id="preview-msg" class="muted" role="status"></p>
-    </section>
-
-    <section id="preview-card" class="card hidden">
-      <h2>3. 核对预览并确认执行</h2>
-      <p id="preview-summary" class="summary"></p>
-      <p id="preview-hard-note" class="danger-text hidden">本次将执行彻底硬删除！</p>
-
-      <h3>匹配的文件夹（<span id="folder-count-label">0</span>）</h3>
-      <ul id="folders-list" class="folder-list"></ul>
-
-      <h3>匹配的条目（<span id="cipher-count-label">0</span>）</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>条目名称</th><th>所属文件夹</th><th>状态</th></tr>
-          </thead>
-          <tbody id="ciphers-body"></tbody>
-        </table>
-      </div>
-
-      <div class="confirm-box">
-        <label for="confirm-input">确认执行请在下方输入精确的大写 <strong>YES</strong></label>
-        <div class="row">
-          <input type="text" id="confirm-input" autocomplete="off" placeholder="YES">
-          <button id="btn-execute" type="button" class="danger" disabled>执行删除</button>
+        <div class="form-grid">
+          <label for="target">匹配目标（文件夹路径）</label>
+          <input type="text" id="target" autocomplete="off" placeholder="例如：工作/项目A/已归档">
         </div>
-      </div>
-    </section>
+        <div class="form-grid">
+          <label for="mode">匹配方式</label>
+          <select id="mode">
+            <option value="prefix">路径前缀（级联包含 target/ 下的所有子文件夹）</option>
+            <option value="regex">文件夹路径正则表达式</option>
+          </select>
+        </div>
+        <div class="checkbox-row">
+          <label><input type="checkbox" id="include-deleted"> 包含已在回收站的条目（默认不包含）</label>
+        </div>
+        <div class="checkbox-row danger-check">
+          <label><input type="checkbox" id="hard"> 使用彻底硬删除（不可恢复；默认软删除进回收站）</label>
+        </div>
+        <p id="mode-warning" class="danger-text hidden">警告：当前选择了彻底硬删除，数据将永久移除且无法从回收站恢复！</p>
+        <div class="row">
+          <button id="btn-preview" type="button" class="primary">生成预览（Dry-Run，只读）</button>
+        </div>
+        <p id="preview-msg" class="muted" role="status"></p>
+      </section>
 
-    <section id="exec-card" class="card hidden">
-      <h2>执行结果</h2>
-      <p id="exec-msg" role="status"></p>
-    </section>
+      <section id="preview-card" class="card hidden">
+        <h2>5. 核对预览并确认执行</h2>
+        <p id="preview-summary" class="summary"></p>
+        <p id="preview-hard-note" class="danger-text hidden">本次将执行彻底硬删除！</p>
+
+        <h3>匹配的文件夹（<span id="folder-count-label">0</span>）</h3>
+        <ul id="folders-list" class="folder-list"></ul>
+
+        <h3>匹配的条目（<span id="cipher-count-label">0</span>）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>条目名称</th><th>所属文件夹</th><th>状态</th></tr>
+            </thead>
+            <tbody id="ciphers-body"></tbody>
+          </table>
+        </div>
+
+        <div class="confirm-box">
+          <div class="form-grid">
+            <label for="secondary-password-input">二级密码（必填）</label>
+            <input type="password" id="secondary-password-input" autocomplete="off" placeholder="输入二级密码以确认本次删除">
+          </div>
+          <label for="confirm-input">确认执行请在下方输入精确的大写 <strong>YES</strong></label>
+          <div class="row">
+            <input type="text" id="confirm-input" autocomplete="off" placeholder="YES">
+            <button id="btn-execute" type="button" class="danger" disabled>执行删除</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="exec-card" class="card hidden">
+        <h2>执行结果</h2>
+        <p id="exec-msg" role="status"></p>
+      </section>
     </div>
   </main>
   <script src="/app.js"></script>

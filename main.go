@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/tiankongzhise/vw-prune/internal/config"
 	"github.com/tiankongzhise/vw-prune/internal/cred"
+	"github.com/tiankongzhise/vw-prune/internal/store"
 	"github.com/tiankongzhise/vw-prune/internal/vault"
 	"github.com/tiankongzhise/vw-prune/internal/webui"
 )
@@ -43,12 +45,14 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 		allowRemoteWeb = fs.Bool("allow-remote-web", false, "allow binding WebUI to a non-loopback address (dangerous)")
 		openBrowser    = fs.Bool("open-browser", false, "open the WebUI URL in the default browser automatically after startup")
 		envFile        = fs.String("env-file", ".env", "path to .env configuration file")
+		dbPath         = fs.String("db", "vw-prune.db", "path to local SQLite database for WebUI auth and encrypted secrets")
 		target         = fs.String("target", "", "target folder path prefix (includes target + '/' subfolders)")
 		regexPattern   = fs.String("regex", "", "regex pattern matched against decrypted folder paths")
 		includeDeleted = fs.Bool("include-deleted", false, "include items already in trash (deletedDate != null)")
 		hard           = fs.Bool("hard", false, "hard delete permanently instead of soft-deleting to trash")
 		confirm        = fs.Bool("confirm", false, "execute deletion directly (skips dry-run-only and interactive YES prompt)")
 		dryRun         = fs.Bool("dry-run", true, "dry-run only (default true); set --dry-run=false to be prompted for YES")
+		secondaryPass  = fs.String("secondary-password", "", "secondary password required for real deletion (or env VW_PRUNE_SECONDARY_PASSWORD; prompted if omitted)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -58,7 +62,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 		if *target != "" || *regexPattern != "" || *listFolders {
 			return errors.New("do not pass --target, --regex or --list-folders with --web; use the folder browser in the page")
 		}
-		return runWeb(ctx, *listenAddr, *allowRemoteWeb, *openBrowser, *envFile, stdout)
+		return runWeb(ctx, *listenAddr, *allowRemoteWeb, *openBrowser, *envFile, *dbPath, stdout)
 	}
 	if *openBrowser {
 		return errors.New("--open-browser can only be used together with --web")
@@ -67,7 +71,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 		if *target != "" || *regexPattern != "" || *confirm {
 			return errors.New("--list-folders is read-only and cannot be combined with --target, --regex or --confirm")
 		}
-		session := &vaultSession{envPath: *envFile}
+		session := &vaultSession{envPath: *envFile, dbPath: *dbPath}
 		defer session.close()
 		return runListFolders(ctx, session, stdout)
 	}
@@ -83,24 +87,43 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 	if strings.TrimSpace(matchOpts.Target) == "" {
 		return errors.New("a target is required in CLI mode: pass --target <folderPath> or --regex <pattern> (or use --web)")
 	}
-	session := &vaultSession{envPath: *envFile}
+	session := &vaultSession{envPath: *envFile, dbPath: *dbPath}
 	defer session.close()
-	return runCLI(ctx, session, matchOpts, *hard, *confirm, *dryRun, stdout, stdin)
+	return runCLI(ctx, session, matchOpts, *hard, *confirm, *dryRun, *secondaryPass, stdout, stdin)
 }
 
-// vaultSession lazily loads .env + Windows credentials into memory only and
-// caches the decrypted vault snapshot between previews.
-type vaultSession struct {
-	envPath  string
-	readCred func(target string) (string, []byte, error)
+// resolvedSecrets holds connection settings and secrets in memory only.
+// Never log or serialize this struct.
+type resolvedSecrets struct {
+	Host           string
+	GrantType      string
+	Scope          string
+	ClientID       string
+	ClientSecret   string
+	Email          string
+	MasterPassword string
+	StorageMode    string
+	TargetName     string
+}
 
-	mu       sync.Mutex
-	cfg      *config.Config
-	email    string
-	password string
-	credOK   bool
-	dv       *vault.DecryptedVault
-	client   *vault.Client
+// vaultSession resolves secrets from the local SQLite store (encrypted with the
+// .env key, or Windows Credential Manager when configured in WebUI) and falls
+// back to legacy .env + Windows Credential Manager entries. Secrets live in
+// memory only and are cleared on close().
+type vaultSession struct {
+	envPath         string
+	dbPath          string
+	readCred        func(target string) (string, []byte, error)
+	writeCred       func(target, username string, secret []byte) error
+	verifySecondary func(password string) error
+
+	mu      sync.Mutex
+	cfg     *config.Config
+	st      *store.Store
+	secrets *resolvedSecrets
+	credOK  bool
+	dv      *vault.DecryptedVault
+	client  *vault.Client
 }
 
 func (s *vaultSession) readGeneric(target string) (string, []byte, error) {
@@ -110,27 +133,163 @@ func (s *vaultSession) readGeneric(target string) (string, []byte, error) {
 	return cred.ReadGeneric(target)
 }
 
-func (s *vaultSession) ensureSecretsLoaded() error {
+func (s *vaultSession) writeGeneric(target, username string, secret []byte) error {
+	if s.writeCred != nil {
+		return s.writeCred(target, username, secret)
+	}
+	return cred.WriteGeneric(target, username, secret)
+}
+
+func (s *vaultSession) dbFile() string {
+	if strings.TrimSpace(s.dbPath) == "" {
+		return "vw-prune.db"
+	}
+	return s.dbPath
+}
+
+// openStoreLocked opens the SQLite database lazily. Caller holds s.mu.
+func (s *vaultSession) openStoreLocked() error {
+	if s.st != nil {
+		return nil
+	}
+	st, err := store.Open(s.dbFile())
+	if err != nil {
+		return fmt.Errorf("打开本地 SQLite 数据库失败: %w", err)
+	}
+	s.st = st
+	return nil
+}
+
+// loadConfigLocked reads .env. Caller holds s.mu.
+func (s *vaultSession) loadConfigLocked() (*config.Config, error) {
 	cfg, err := config.Load(s.envPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s.cfg = cfg
-	username, secretBytes, err := s.readGeneric(cfg.TargetName)
+	return cfg, nil
+}
+
+// ensureSecretsLoadedLocked resolves all secrets into s.secrets.
+// Caller holds s.mu and passes an already loaded cfg.
+func (s *vaultSession) ensureSecretsLoadedLocked(cfg *config.Config) error {
+	if err := s.openStoreLocked(); err != nil {
+		return err
+	}
+	row, err := s.st.LoadCredentialConfig(cfg.EncKey)
 	if err != nil {
-		s.credOK = false
-		return fmt.Errorf("read Windows credential for target_name failed: %w", err)
+		return fmt.Errorf("读取 SQLite 加密机密失败（请检查 .env 中 VW_PRUNE_ENC_KEY 是否与保存时一致）: %w", err)
 	}
-	if strings.TrimSpace(username) == "" {
-		clear(secretBytes)
-		s.credOK = false
-		return errors.New("credential username (email) is empty")
+	var sec resolvedSecrets
+	if row != nil {
+		sec.Host = strings.TrimRight(strings.TrimSpace(row.Host), "/")
+		sec.GrantType = row.GrantType
+		sec.Scope = row.Scope
+		sec.ClientID = row.ClientID
+		sec.ClientSecret = row.ClientSecret
+		sec.Email = strings.TrimSpace(row.Email)
+		sec.StorageMode = row.StorageMode
+		sec.TargetName = strings.TrimSpace(row.TargetName)
+		if sec.Host == "" {
+			sec.Host = cfg.Host
+		}
+		if sec.GrantType == "" {
+			sec.GrantType = cfg.GrantType
+		}
+		if sec.Scope == "" {
+			sec.Scope = cfg.Scope
+		}
+		if sec.ClientID == "" {
+			sec.ClientID = cfg.ClientID
+		}
+		if sec.ClientSecret == "" {
+			sec.ClientSecret = cfg.ClientSecret
+		}
+		if sec.StorageMode == store.StorageModeWindowsCred {
+			target := sec.TargetName
+			if target == "" {
+				target = strings.TrimSpace(cfg.TargetName)
+			}
+			if target == "" {
+				return errors.New("Windows 凭据存储模式缺少凭据 TargetName，请在 WebUI 中重新填写并保存")
+			}
+			sec.TargetName = target
+			username, blob, rerr := s.readGeneric(target)
+			if rerr != nil {
+				return fmt.Errorf("读取 Windows 凭据（TargetName=%s）失败: %w", target, rerr)
+			}
+			if strings.TrimSpace(username) != "" {
+				sec.Email = strings.TrimSpace(username)
+			}
+			sec.MasterPassword = string(blob)
+			clear(blob)
+		}
+	} else {
+		// Legacy mode: .env host/client_id/client_secret/target_name + Windows cred.
+		sec.Host = cfg.Host
+		sec.GrantType = cfg.GrantType
+		sec.Scope = cfg.Scope
+		sec.ClientID = cfg.ClientID
+		sec.ClientSecret = cfg.ClientSecret
+		sec.StorageMode = "env_legacy"
+		sec.TargetName = strings.TrimSpace(cfg.TargetName)
+		if sec.TargetName != "" {
+			username, blob, rerr := s.readGeneric(sec.TargetName)
+			if rerr != nil {
+				return fmt.Errorf("读取 Windows 凭据（TargetName=%s）失败: %w", sec.TargetName, rerr)
+			}
+			sec.Email = strings.TrimSpace(username)
+			sec.MasterPassword = string(blob)
+			clear(blob)
+		}
 	}
-	s.email = strings.TrimSpace(username)
-	s.password = string(secretBytes)
-	clear(secretBytes)
+	if sec.GrantType == "" {
+		sec.GrantType = "client_credentials"
+	}
+	if sec.Scope == "" {
+		sec.Scope = "api"
+	}
+	if err := validateResolvedSecrets(&sec); err != nil {
+		return err
+	}
+	s.secrets = &sec
 	s.credOK = true
 	return nil
+}
+
+func validateResolvedSecrets(sec *resolvedSecrets) error {
+	var missing []string
+	if sec.Host == "" {
+		missing = append(missing, "host（Vaultwarden 地址）")
+	}
+	if sec.ClientID == "" {
+		missing = append(missing, "client_id")
+	}
+	if sec.ClientSecret == "" {
+		missing = append(missing, "client_secret")
+	}
+	if sec.Email == "" {
+		missing = append(missing, "email（账号邮箱）")
+	}
+	if sec.MasterPassword == "" {
+		missing = append(missing, "主密码")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("机密配置不完整，缺少：%s（请在 WebUI 中填写并保存，或配置 .env + Windows 凭据）", strings.Join(missing, "、"))
+	}
+	return nil
+}
+
+// ensureSecretsLoaded loads and validates secrets, acquiring s.mu.
+func (s *vaultSession) ensureSecretsLoaded() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg == nil {
+		if _, err := s.loadConfigLocked(); err != nil {
+			return err
+		}
+	}
+	return s.ensureSecretsLoadedLocked(s.cfg)
 }
 
 func (s *vaultSession) status(ctx context.Context) webui.StatusResponse {
@@ -140,49 +299,290 @@ func (s *vaultSession) status(ctx context.Context) webui.StatusResponse {
 	st := webui.StatusResponse{}
 	cfg, err := config.Load(s.envPath)
 	if err != nil {
-		st.Message = "读取 .env 失败，请确认在工作目录下存在有效的 .env 文件。"
-		return st
-	}
-	st.EnvLoaded = true
-	st.Host = cfg.Host
-
-	if s.credOK && s.email != "" && s.password != "" {
-		st.CredentialFound = true
-		st.MaskedEmail = cred.MaskEmail(s.email)
-		st.Message = "凭据已在内存中就绪（来自 Windows 凭据管理器，未回显明文）。"
-		return st
-	}
-
-	// Probe credential store without caching failure permanently.
-	username, secretBytes, credErr := s.readGeneric(cfg.TargetName)
-	if credErr != nil || username == "" || len(secretBytes) == 0 {
-		clear(secretBytes)
-		st.CredentialFound = false
-		st.Message = "未能在 Windows 凭据管理器读取 target_name 对应的通用凭据，请用 cmdkey 创建或检查 .env 中的 target_name。"
+		st.Message = "读取 .env 失败，请确认存在有效的 .env 文件。"
 		return st
 	}
 	s.cfg = cfg
-	s.email = strings.TrimSpace(username)
-	s.password = string(secretBytes)
-	clear(secretBytes)
-	s.credOK = true
+	st.EnvLoaded = len(cfg.EncKey) == 32
+	st.Host = cfg.Host
+	st.ClientIDConfigured = cfg.ClientID != ""
+
+	if err := s.ensureSecretsLoadedLocked(cfg); err != nil {
+		st.CredentialFound = false
+		if s.st != nil {
+			if row, rerr := s.st.LoadCredentialConfig(cfg.EncKey); rerr == nil && row != nil {
+				st.Host = row.Host
+				st.StorageMode = row.StorageMode
+				st.TargetName = row.TargetName
+				st.ClientIDConfigured = row.ClientID != ""
+				if strings.TrimSpace(row.Email) != "" {
+					st.MaskedEmail = cred.MaskEmail(row.Email)
+				}
+			}
+		}
+		st.Message = err.Error()
+		return st
+	}
 	st.CredentialFound = true
-	st.MaskedEmail = cred.MaskEmail(s.email)
-	st.Message = "凭据已就绪。"
+	st.Host = s.secrets.Host
+	st.StorageMode = s.secrets.StorageMode
+	st.TargetName = s.secrets.TargetName
+	st.ClientIDConfigured = s.secrets.ClientID != ""
+	st.MaskedEmail = cred.MaskEmail(s.secrets.Email)
+	switch s.secrets.StorageMode {
+	case store.StorageModeWindowsCred:
+		st.Message = fmt.Sprintf("凭据已在内存中就绪：主密码来自 Windows 凭据管理器（TargetName=%s），client_secret 以 .env 密钥加密存储于本地 SQLite（均未回显明文）。", s.secrets.TargetName)
+	case store.StorageModeSQLite:
+		st.Message = "凭据已在内存中就绪：机密来自本地 SQLite（使用 .env 中 VW_PRUNE_ENC_KEY 以 AES-256-GCM 加密存储，未回显明文）。"
+	default:
+		st.Message = "凭据已在内存中就绪（旧版 .env + Windows 凭据管理器模式，未回显明文）。"
+	}
 	return st
 }
 
-// connect performs OAuth token fetch on a new API client. Caller holds s.mu.
-func (s *vaultSession) connect(ctx context.Context) (*vault.Client, error) {
-	if s.cfg == nil || !s.credOK || s.email == "" || s.password == "" {
-		if err := s.ensureSecretsLoaded(); err != nil {
+// GetSecrets returns non-sensitive metadata for the WebUI secrets form.
+// It never returns master password or client_secret values.
+func (s *vaultSession) GetSecrets(ctx context.Context) (webui.SecretsView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := s.loadConfigLocked()
+	if err != nil {
+		return webui.SecretsView{}, fmt.Errorf("读取 .env 失败: %w", err)
+	}
+	if err := s.openStoreLocked(); err != nil {
+		return webui.SecretsView{}, err
+	}
+	view := webui.SecretsView{
+		Host:               cfg.Host,
+		GrantType:          cfg.GrantType,
+		Scope:              cfg.Scope,
+		ClientID:           cfg.ClientID,
+		StorageMode:        store.StorageModeSQLite,
+		TargetName:         cfg.TargetName,
+		HasClientSecret:    cfg.ClientSecret != "",
+		WindowsCredSupport: runtime.GOOS == "windows",
+	}
+	row, err := s.st.LoadCredentialConfig(cfg.EncKey)
+	if err != nil {
+		return webui.SecretsView{}, fmt.Errorf("读取 SQLite 加密机密失败（请检查 .env 中 VW_PRUNE_ENC_KEY）: %w", err)
+	}
+	if row != nil {
+		view.Host = row.Host
+		view.GrantType = row.GrantType
+		view.Scope = row.Scope
+		view.ClientID = row.ClientID
+		view.Email = row.Email
+		view.StorageMode = row.StorageMode
+		view.TargetName = row.TargetName
+		view.HasClientSecret = row.ClientSecret != ""
+		view.HasMasterPassword = row.MasterPassword != ""
+		if row.StorageMode == store.StorageModeWindowsCred {
+			view.HasMasterPassword = false
+			if row.TargetName != "" {
+				_, blob, rerr := s.readGeneric(row.TargetName)
+				if rerr == nil && len(blob) > 0 {
+					view.HasMasterPassword = true
+				}
+				clear(blob)
+			}
+		}
+	}
+	return view, nil
+}
+
+// SaveSecrets validates and stores secrets entered in the WebUI:
+//   - storageMode=sqlite: both master password and client_secret are encrypted
+//     with the .env AES-256 key (AES-256-GCM) and stored in local SQLite.
+//   - storageMode=windows_cred: master password is written to Windows Credential
+//     Manager under the explicitly supplied TargetName (UserName=email,
+//     CredentialBlob=UTF-16LE master password); SQLite never stores the master
+//     password in this mode. client_secret is still encrypted in SQLite.
+func (s *vaultSession) SaveSecrets(ctx context.Context, in webui.SecretsInput) (webui.SecretsView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := s.loadConfigLocked()
+	if err != nil {
+		// .env may not exist yet (e.g. CLI-less first save); EnsureEncKey creates it.
+		if _, _, kerr := config.EnsureEncKey(s.envPath); kerr != nil {
+			return webui.SecretsView{}, fmt.Errorf("读取或初始化 .env 失败: %w", kerr)
+		}
+		cfg, err = s.loadConfigLocked()
+		if err != nil {
+			return webui.SecretsView{}, fmt.Errorf("读取 .env 失败: %w", err)
+		}
+	}
+	if len(cfg.EncKey) != 32 {
+		key, _, kerr := config.EnsureEncKey(s.envPath)
+		if kerr != nil {
+			return webui.SecretsView{}, fmt.Errorf(".env 加密密钥初始化失败: %w", kerr)
+		}
+		cfg.EncKey = key
+	}
+	if err := s.openStoreLocked(); err != nil {
+		return webui.SecretsView{}, err
+	}
+	existing, err := s.st.LoadCredentialConfig(cfg.EncKey)
+	if err != nil {
+		return webui.SecretsView{}, fmt.Errorf("读取现有 SQLite 机密失败（请检查 .env 中 VW_PRUNE_ENC_KEY）: %w", err)
+	}
+
+	clientSecret := in.ClientSecret
+	if clientSecret == "" {
+		switch {
+		case existing != nil && existing.ClientSecret != "":
+			clientSecret = existing.ClientSecret
+		case s.secrets != nil && s.secrets.ClientSecret != "":
+			clientSecret = s.secrets.ClientSecret
+		case cfg.ClientSecret != "":
+			clientSecret = cfg.ClientSecret
+		default:
+			return webui.SecretsView{}, errors.New("首次保存请填写 client_secret")
+		}
+	}
+
+	mode := in.StorageMode
+	if mode != store.StorageModeSQLite && mode != store.StorageModeWindowsCred {
+		return webui.SecretsView{}, errors.New("storageMode 只能为 sqlite 或 windows_cred")
+	}
+	targetName := strings.TrimSpace(in.TargetName)
+	masterPassword := in.MasterPassword
+
+	switch mode {
+	case store.StorageModeSQLite:
+		if masterPassword == "" {
+			switch {
+			case existing != nil && existing.StorageMode == store.StorageModeSQLite && existing.MasterPassword != "":
+				masterPassword = existing.MasterPassword
+			case s.secrets != nil && s.secrets.MasterPassword != "" && (existing == nil || existing.StorageMode == store.StorageModeSQLite):
+				masterPassword = s.secrets.MasterPassword
+			default:
+				return webui.SecretsView{}, errors.New("首次以 SQLite 加密存储保存时请填写主密码（master password）")
+			}
+		}
+	case store.StorageModeWindowsCred:
+		if targetName == "" {
+			return webui.SecretsView{}, errors.New("选择 Windows 凭据存储时必须明确填写凭据 TargetName")
+		}
+		if masterPassword != "" {
+			if werr := s.writeGeneric(targetName, in.Email, []byte(masterPassword)); werr != nil {
+				return webui.SecretsView{}, fmt.Errorf("写入 Windows 凭据管理器失败（TargetName=%s）: %w", targetName, werr)
+			}
+		} else {
+			user, blob, rerr := s.readGeneric(targetName)
+			if rerr != nil || len(blob) == 0 {
+				clear(blob)
+				return webui.SecretsView{}, fmt.Errorf("未能在 Windows 凭据管理器中读取 TargetName=%s 的已有凭据，请填写主密码以写入新凭据，或检查 TargetName", targetName)
+			}
+			existingUser := strings.TrimSpace(user)
+			if existingUser != "" && in.Email != "" && !strings.EqualFold(existingUser, in.Email) {
+				clear(blob)
+				return webui.SecretsView{}, fmt.Errorf("TargetName=%s 的已有凭据 UserName 与填写的邮箱不一致；请核对邮箱，或填写主密码覆盖写入", targetName)
+			}
+			masterPassword = string(blob)
+			clear(blob)
+		}
+	}
+
+	toSave := &store.CredentialConfig{
+		Host:           strings.TrimRight(strings.TrimSpace(in.Host), "/"),
+		GrantType:      in.GrantType,
+		Scope:          in.Scope,
+		ClientID:       in.ClientID,
+		TargetName:     targetName,
+		Email:          strings.TrimSpace(in.Email),
+		StorageMode:    mode,
+		MasterPassword: masterPassword,
+		ClientSecret:   clientSecret,
+	}
+	if mode == store.StorageModeWindowsCred {
+		// Ensure the master password is never persisted in SQLite in this mode.
+		toSave.MasterPassword = ""
+	}
+	if err := s.st.SaveCredentialConfig(toSave, cfg.EncKey); err != nil {
+		return webui.SecretsView{}, fmt.Errorf("保存加密机密到 SQLite 失败: %w", err)
+	}
+
+	// Invalidate cached token/decrypted vault and update in-memory secrets.
+	if s.dv != nil {
+		s.dv.Clear()
+		s.dv = nil
+	}
+	s.client = nil
+	s.secrets = &resolvedSecrets{
+		Host:           toSave.Host,
+		GrantType:      toSave.GrantType,
+		Scope:          toSave.Scope,
+		ClientID:       toSave.ClientID,
+		ClientSecret:   clientSecret,
+		Email:          toSave.Email,
+		MasterPassword: masterPassword,
+		StorageMode:    mode,
+		TargetName:     targetName,
+	}
+	if s.secrets.GrantType == "" {
+		s.secrets.GrantType = "client_credentials"
+	}
+	if s.secrets.Scope == "" {
+		s.secrets.Scope = "api"
+	}
+	s.credOK = true
+
+	return webui.SecretsView{
+		Host:               s.secrets.Host,
+		GrantType:          s.secrets.GrantType,
+		Scope:              s.secrets.Scope,
+		ClientID:           s.secrets.ClientID,
+		Email:              s.secrets.Email,
+		StorageMode:        mode,
+		TargetName:         targetName,
+		HasClientSecret:    clientSecret != "",
+		HasMasterPassword:  masterPassword != "",
+		WindowsCredSupport: runtime.GOOS == "windows",
+	}, nil
+}
+
+// verifySecondaryPassword checks the secondary password against the local
+// SQLite PBKDF2 hash. Required for every real delete operation (WebUI or CLI).
+func (s *vaultSession) verifySecondaryPassword(password string) error {
+	if s.verifySecondary != nil {
+		return s.verifySecondary(password)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.openStoreLocked(); err != nil {
+		return err
+	}
+	ok, err := s.st.VerifySecondaryPassword(password)
+	if errors.Is(err, store.ErrSecondaryPasswordNotSet) {
+		return errors.New("尚未设置二级密码，请先在 WebUI「安全设置」中设置二级密码后再执行删除")
+	}
+	if err != nil {
+		return fmt.Errorf("校验二级密码失败: %w", err)
+	}
+	if !ok {
+		return errors.New("二级密码错误，未执行删除")
+	}
+	return nil
+}
+
+// connectLocked performs OAuth token fetch on a new API client. Caller holds s.mu.
+func (s *vaultSession) connectLocked(ctx context.Context) (*vault.Client, error) {
+	if !s.credOK || s.secrets == nil {
+		if s.cfg == nil {
+			if _, err := s.loadConfigLocked(); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.ensureSecretsLoadedLocked(s.cfg); err != nil {
 			return nil, err
 		}
 	}
 	if s.client == nil {
-		s.client = vault.NewClient(s.cfg.Host, nil)
+		s.client = vault.NewClient(s.secrets.Host, nil)
 	}
-	if _, err := s.client.EnsureToken(ctx, s.cfg.GrantType, s.cfg.Scope, s.cfg.ClientID, s.cfg.ClientSecret); err != nil {
+	if _, err := s.client.EnsureToken(ctx, s.secrets.GrantType, s.secrets.Scope, s.secrets.ClientID, s.secrets.ClientSecret); err != nil {
 		return nil, err
 	}
 	return s.client, nil
@@ -192,11 +592,11 @@ func (s *vaultSession) syncFresh(ctx context.Context) (*vault.DecryptedVault, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	client, err := s.connect(ctx)
+	client, err := s.connectLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
-	dv, err := vault.OpenVault(ctx, client, s.email, s.password)
+	dv, err := vault.OpenVault(ctx, client, s.secrets.Email, s.secrets.MasterPassword)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +611,7 @@ func (s *vaultSession) syncFresh(ctx context.Context) (*vault.DecryptedVault, er
 func (s *vaultSession) freshExecutor(ctx context.Context) (*vault.Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.connect(ctx)
+	return s.connectLocked(ctx)
 }
 
 func (s *vaultSession) close() {
@@ -221,9 +621,13 @@ func (s *vaultSession) close() {
 		s.dv.Clear()
 		s.dv = nil
 	}
-	s.password = ""
+	s.secrets = nil
 	s.credOK = false
-	s.email = ""
+	s.client = nil
+	if s.st != nil {
+		_ = s.st.Close()
+		s.st = nil
+	}
 }
 
 func runListFolders(ctx context.Context, session *vaultSession, stdout io.Writer) error {
@@ -248,7 +652,7 @@ func runListFolders(ctx context.Context, session *vaultSession, stdout io.Writer
 	return nil
 }
 
-func runCLI(ctx context.Context, session *vaultSession, opts vault.MatchOptions, hard, confirm, dryRun bool, stdout io.Writer, stdin io.Reader) error {
+func runCLI(ctx context.Context, session *vaultSession, opts vault.MatchOptions, hard, confirm, dryRun bool, secondaryPassword string, stdout io.Writer, stdin io.Reader) error {
 	dv, err := session.syncFresh(ctx)
 	if err != nil {
 		return err
@@ -286,13 +690,13 @@ func runCLI(ctx context.Context, session *vaultSession, opts vault.MatchOptions,
 		fmt.Fprintf(stdout, "已跳过无法解密名称的个人条目: %d 个\n", plan.SkippedUnreadableCnt)
 	}
 
+	reader := bufio.NewReader(stdin)
 	shouldExecute := false
 	switch {
 	case confirm:
 		shouldExecute = true
 	case !dryRun:
 		fmt.Fprint(stdout, "\n即将执行真实删除！请在终端输入精确的大写 YES 后回车确认（任意其他输入取消）：")
-		reader := bufio.NewReader(stdin)
 		line, readErr := reader.ReadString('\n')
 		answer := strings.TrimRight(line, "\r\n")
 		if readErr != nil && line == "" {
@@ -311,6 +715,22 @@ func runCLI(ctx context.Context, session *vaultSession, opts vault.MatchOptions,
 	}
 
 	if shouldExecute {
+		if strings.TrimSpace(secondaryPassword) == "" {
+			secondaryPassword = os.Getenv("VW_PRUNE_SECONDARY_PASSWORD")
+		}
+		if secondaryPassword == "" {
+			fmt.Fprint(stdout, "\n请输入二级密码后回车确认（留空或错误将取消，不会执行删除）：")
+			line, readErr := reader.ReadString('\n')
+			secondaryPassword = strings.TrimRight(line, "\r\n")
+			if (readErr != nil && line == "") || secondaryPassword == "" {
+				fmt.Fprintln(stdout, "\n未输入二级密码，已取消，未执行任何删除。")
+				return nil
+			}
+		}
+		if err := session.verifySecondaryPassword(secondaryPassword); err != nil {
+			fmt.Fprintf(stdout, "\n二级密码校验失败：%v\n", err)
+			return fmt.Errorf("二级密码校验失败: %w", err)
+		}
 		client, err := session.freshExecutor(ctx)
 		if err != nil {
 			return err
@@ -331,7 +751,7 @@ func runCLI(ctx context.Context, session *vaultSession, opts vault.MatchOptions,
 	return nil
 }
 
-func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBrowser bool, envPath string, stdout io.Writer) error {
+func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBrowser bool, envPath string, dbPath string, stdout io.Writer) error {
 	host, _, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return fmt.Errorf("invalid --listen address: %w", err)
@@ -347,13 +767,25 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBro
 		fmt.Fprintln(os.Stderr, "WARNING: binding WebUI to a non-loopback interface; anyone able to reach this port with the session token could trigger deletions.")
 	}
 
-	session := &vaultSession{envPath: envPath}
+	// Ensure .env has a local AES-256 encryption key (auto-generate on first run).
+	if _, generated, kerr := config.EnsureEncKey(envPath); kerr != nil {
+		return fmt.Errorf("初始化 .env 加密密钥失败: %w", kerr)
+	} else if generated {
+		fmt.Fprintf(stdout, "未在 %s 中找到 VW_PRUNE_ENC_KEY，已自动生成随机 256 位加密密钥并写入该文件（密钥内容不会显示，请妥善备份）。\n", envPath)
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return fmt.Errorf("打开本地 SQLite 数据库失败: %w", err)
+	}
+	session := &vaultSession{envPath: envPath, dbPath: dbPath, st: st}
 	defer session.close()
 
 	srvCtx, cancelSrv := context.WithCancel(ctx)
 	defer cancelSrv()
 
 	deps := webui.Dependencies{
+		Auth: st,
 		StatusFunc: func(ctx context.Context) webui.StatusResponse {
 			return session.status(ctx)
 		},
@@ -381,6 +813,12 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBro
 				return nil, err
 			}
 			return vault.ExecutePlan(ctx, client, plan, hard, nil)
+		},
+		SecretsGetFunc: func(ctx context.Context) (webui.SecretsView, error) {
+			return session.GetSecrets(ctx)
+		},
+		SecretsSaveFunc: func(ctx context.Context, in webui.SecretsInput) (webui.SecretsView, error) {
+			return session.SaveSecrets(ctx, in)
 		},
 		ShutdownFunc: func() {
 			// Clear decrypted keys and master password from memory immediately,
@@ -413,6 +851,7 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBro
 	fmt.Fprintln(stdout, "vw-prune WebUI 已启动。")
 	fmt.Fprintln(stdout, "请在本机浏览器中打开以下 URL（包含会话令牌，请勿转发或截图分享）：")
 	fmt.Fprintf(stdout, "  %s\n", browserURL)
+	fmt.Fprintln(stdout, "首次启动默认登录密码为 admin，登录后必须立即修改；机密信息请在登录后于 WebUI 页面中填写（加密存入 SQLite 或 Windows 凭据管理器）。")
 	fmt.Fprintln(stdout, "按 Ctrl+C 或在网页右上角点击「关闭服务」可停止服务并清空内存中的凭据。")
 
 	httpSrv := &http.Server{
