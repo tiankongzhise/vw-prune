@@ -32,3 +32,10 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Local binaries without extension (Unix)
+/vw-prune
+/vw-prune-linux*
+
+# Local agent workspace memory / state
+.workbuddy-ai/

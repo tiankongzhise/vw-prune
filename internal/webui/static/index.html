@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vw-prune · Vaultwarden 清理工具</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>vw-prune</h1>
+      <p class="subtitle">Vaultwarden / Bitwarden 文件夹级联匹配与批量清理（内嵌本地 WebUI）</p>
+    </header>
+
+    <section id="token-panel" class="card warn hidden">
+      <h2>需要会话令牌</h2>
+      <p>页面未能从地址栏读取会话令牌。请粘贴终端启动时打印的访问 URL 中 <code>#token=</code> 后面的值（仅保存在当前页面内存中）。</p>
+      <div class="row">
+        <input type="password" id="manual-token" autocomplete="off" placeholder="粘贴会话令牌">
+        <button id="btn-set-token" type="button">使用令牌</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-title">
+        <h2>1. 运行环境与凭据状态</h2>
+        <button id="btn-refresh-status" type="button" class="secondary">刷新状态</button>
+      </div>
+      <dl class="status-grid">
+        <dt>服务地址</dt><dd id="status-host">加载中...</dd>
+        <dt>.env 配置</dt><dd id="status-env">-</dd>
+        <dt>Windows 凭据</dt><dd id="status-cred">-</dd>
+        <dt>账号邮箱</dt><dd id="status-email">-</dd>
+      </dl>
+      <p id="status-msg" class="muted" role="status"></p>
+    </section>
+
+    <section class="card">
+      <h2>2. 设置匹配条件并预览（Dry-Run）</h2>
+      <div class="form-grid">
+        <label for="target">匹配目标（文件夹路径）</label>
+        <input type="text" id="target" autocomplete="off" placeholder="例如：工作/项目A/已归档">
+      </div>
+      <div class="form-grid">
+        <label for="mode">匹配方式</label>
+        <select id="mode">
+          <option value="prefix">路径前缀（级联包含 target/ 下的所有子文件夹）</option>
+          <option value="regex">文件夹路径正则表达式</option>
+        </select>
+      </div>
+      <div class="checkbox-row">
+        <label><input type="checkbox" id="include-deleted"> 包含已在回收站的条目（默认不包含）</label>
+      </div>
+      <div class="checkbox-row danger-check">
+        <label><input type="checkbox" id="hard"> 使用彻底硬删除（不可恢复；默认软删除进回收站）</label>
+      </div>
+      <p id="mode-warning" class="danger-text hidden">警告：当前选择了彻底硬删除，数据将永久移除且无法从回收站恢复！</p>
+      <div class="row">
+        <button id="btn-preview" type="button" class="primary">生成预览（Dry-Run，只读）</button>
+      </div>
+      <p id="preview-msg" class="muted" role="status"></p>
+    </section>
+
+    <section id="preview-card" class="card hidden">
+      <h2>3. 核对预览并确认执行</h2>
+      <p id="preview-summary" class="summary"></p>
+      <p id="preview-hard-note" class="danger-text hidden">本次将执行彻底硬删除！</p>
+
+      <h3>匹配的文件夹（<span id="folder-count-label">0</span>）</h3>
+      <ul id="folders-list" class="folder-list"></ul>
+
+      <h3>匹配的条目（<span id="cipher-count-label">0</span>）</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>条目名称</th><th>所属文件夹</th><th>状态</th></tr>
+          </thead>
+          <tbody id="ciphers-body"></tbody>
+        </table>
+      </div>
+
+      <div class="confirm-box">
+        <label for="confirm-input">确认执行请在下方输入精确的大写 <strong>YES</strong></label>
+        <div class="row">
+          <input type="text" id="confirm-input" autocomplete="off" placeholder="YES">
+          <button id="btn-execute" type="button" class="danger" disabled>执行删除</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="exec-card" class="card hidden">
+      <h2>执行结果</h2>
+      <p id="exec-msg" role="status"></p>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
