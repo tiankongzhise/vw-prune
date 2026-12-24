@@ -270,3 +270,40 @@ func TestWebUIShutdownEndpointStopsServer(t *testing.T) {
 		t.Fatal("WebUI listener still reachable after shutdown")
 	}
 }
+
+func TestCLIListFoldersReadOnly(t *testing.T) {
+	fv, err := testutil.NewFakeVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fv.Close()
+	f1, f2 := "f1", "f2"
+	_ = fv.AddFolder(f1, "work")
+	_ = fv.AddFolder(f2, "work/子项目")
+	_ = fv.AddCipher("c1", &f1, nil, "alpha", false)
+	_ = fv.AddCipher("c2", &f2, nil, "beta", false)
+	_ = fv.AddCipher("c3", &f2, nil, "trashed", true)
+
+	envPath := writeFakeEnv(t, fv)
+	session := newFakeSession(envPath, fv)
+	var out bytes.Buffer
+	if err := runListFolders(context.Background(), session, &out); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "work/子项目") || !strings.Contains(got, "work") {
+		t.Fatalf("folder names missing in list-folders output:/n%s", got)
+	}
+	if len(fv.WriteAttempts()) != 0 {
+		t.Fatal("--list-folders must never issue upstream write requests")
+	}
+
+	// Flag combination guards.
+	ctx := context.Background()
+	if err := run(ctx, []string{"--list-folders", "--target", "work"}, io.Discard, strings.NewReader("")); err == nil {
+		t.Fatal("--list-folders with --target must fail")
+	}
+	if err := run(ctx, []string{"--web", "--list-folders"}, io.Discard, strings.NewReader("")); err == nil {
+		t.Fatal("--web with --list-folders must fail")
+	}
+}

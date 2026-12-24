@@ -252,3 +252,41 @@ func TestExecutePlanStopsEarlyOnCipherFailure(t *testing.T) {
 		t.Fatalf("expected execution to stop after 2nd failed batch, got %d events", len(m.events))
 	}
 }
+
+func TestBuildFolderCatalogCountsAndSorting(t *testing.T) {
+	sF1, sF2 := "f-parent", "f-child"
+	orgID := "org1"
+	dv := &vault.DecryptedVault{
+		Folders: []vault.FolderItem{
+			{ID: sF2, Name: "work/sub", Depth: 1},
+			{ID: sF1, Name: "work", Depth: 0},
+			{ID: "f-z", Name: "archive", Depth: 0},
+		},
+		Ciphers: []vault.CipherItem{
+			{ID: "c1", FolderID: &sF1, Name: "direct1", NameDecrypted: true},
+			{ID: "c2", FolderID: &sF1, Name: "direct2", NameDecrypted: true},
+			{ID: "c3", FolderID: &sF2, Name: "in-sub", NameDecrypted: true},
+			{ID: "c4", FolderID: &sF1, Name: "in-trash", NameDecrypted: true, Deleted: true},
+			{ID: "c5", FolderID: nil, Name: "unfiled", NameDecrypted: true},
+			{ID: "c6", FolderID: &sF1, NameDecrypted: false, OrganizationID: &orgID},
+			{ID: "c7", FolderID: &sF1, NameDecrypted: false},
+		},
+	}
+	cat, err := vault.BuildFolderCatalog(dv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cat.FolderCount != 3 || len(cat.Folders) != 3 {
+		t.Fatalf("unexpected folder count: %+v", cat)
+	}
+	if cat.Folders[0].Name != "archive" || cat.Folders[1].Name != "work" || cat.Folders[2].Name != "work/sub" {
+		t.Fatalf("folders not sorted by name: %+v", cat.Folders)
+	}
+	// "work" direct count must be 2 (not counting "in-sub" or trash/unreadable).
+	if cat.Folders[1].CipherCount != 2 || cat.Folders[2].CipherCount != 1 || cat.Folders[0].CipherCount != 0 {
+		t.Fatalf("unexpected direct cipher counts: %+v", cat.Folders)
+	}
+	if cat.TotalReadableCipherCount != 3 || cat.UnfiledCipherCount != 1 || cat.TrashFilteredCount != 1 || cat.SkippedOrgCount != 1 || cat.SkippedUnreadableCount != 1 {
+		t.Fatalf("unexpected catalog totals: %+v", cat)
+	}
+}

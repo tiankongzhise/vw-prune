@@ -38,6 +38,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 
 	var (
 		webMode        = fs.Bool("web", false, "start the embedded local WebUI server")
+		listFolders    = fs.Bool("list-folders", false, "list decrypted personal folders with direct item counts (read-only)")
 		listenAddr     = fs.String("listen", "127.0.0.1:0", "listen address for WebUI (default 127.0.0.1:0)")
 		allowRemoteWeb = fs.Bool("allow-remote-web", false, "allow binding WebUI to a non-loopback address (dangerous)")
 		openBrowser    = fs.Bool("open-browser", false, "open the WebUI URL in the default browser automatically after startup")
@@ -54,13 +55,21 @@ func run(ctx context.Context, args []string, stdout io.Writer, stdin io.Reader) 
 	}
 
 	if *webMode {
-		if *target != "" || *regexPattern != "" {
-			return errors.New("do not pass --target or --regex with --web; enter match conditions in the browser")
+		if *target != "" || *regexPattern != "" || *listFolders {
+			return errors.New("do not pass --target, --regex or --list-folders with --web; use the folder browser in the page")
 		}
 		return runWeb(ctx, *listenAddr, *allowRemoteWeb, *openBrowser, *envFile, stdout)
 	}
 	if *openBrowser {
 		return errors.New("--open-browser can only be used together with --web")
+	}
+	if *listFolders {
+		if *target != "" || *regexPattern != "" || *confirm {
+			return errors.New("--list-folders is read-only and cannot be combined with --target, --regex or --confirm")
+		}
+		session := &vaultSession{envPath: *envFile}
+		defer session.close()
+		return runListFolders(ctx, session, stdout)
 	}
 
 	if *target != "" && *regexPattern != "" {
@@ -217,6 +226,28 @@ func (s *vaultSession) close() {
 	s.email = ""
 }
 
+func runListFolders(ctx context.Context, session *vaultSession, stdout io.Writer) error {
+	dv, err := session.syncFresh(ctx)
+	if err != nil {
+		return err
+	}
+	cat, err := vault.BuildFolderCatalog(dv)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "=== 个人文件夹列表（共 %d 个，只读视图，未发起任何删除）===\n", cat.FolderCount)
+	for _, f := range cat.Folders {
+		fmt.Fprintf(stdout, "  - %s  （本级直接条目: %d）\n", f.Name, f.CipherCount)
+	}
+	fmt.Fprintf(stdout, "\n合计：文件夹内可读非回收站条目 %d 个；未归档可读条目 %d 个；回收站中条目 %d 个（默认不计入）。\n",
+		cat.TotalReadableCipherCount, cat.UnfiledCipherCount, cat.TrashFilteredCount)
+	if cat.SkippedOrgCount > 0 || cat.SkippedUnreadableCount > 0 {
+		fmt.Fprintf(stdout, "已跳过名称无法解密的条目：组织条目 %d 个，其他不可读条目 %d 个。\n", cat.SkippedOrgCount, cat.SkippedUnreadableCount)
+	}
+	fmt.Fprintln(stdout, "提示：将上面的文件夹路径作为 --target 传入即可生成级联 Dry-Run 预览，例如：./vw-prune --target \"路径\"")
+	return nil
+}
+
 func runCLI(ctx context.Context, session *vaultSession, opts vault.MatchOptions, hard, confirm, dryRun bool, stdout io.Writer, stdin io.Reader) error {
 	dv, err := session.syncFresh(ctx)
 	if err != nil {
@@ -325,6 +356,13 @@ func runWeb(ctx context.Context, listenAddr string, allowRemoteWeb bool, openBro
 	deps := webui.Dependencies{
 		StatusFunc: func(ctx context.Context) webui.StatusResponse {
 			return session.status(ctx)
+		},
+		FoldersFunc: func(ctx context.Context) (*vault.FolderCatalog, error) {
+			dv, err := session.syncFresh(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return vault.BuildFolderCatalog(dv)
 		},
 		PreviewFunc: func(ctx context.Context, req webui.PreviewRequest) (*vault.DeletePlan, error) {
 			dv, err := session.syncFresh(ctx)

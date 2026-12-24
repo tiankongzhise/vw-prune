@@ -68,6 +68,7 @@ type ExecuteResponse struct {
 // Dependencies decouples HTTP handlers from credentials, HTTP clients and crypto.
 type Dependencies struct {
 	StatusFunc   func(ctx context.Context) StatusResponse
+	FoldersFunc  func(ctx context.Context) (*vault.FolderCatalog, error) // optional read-only folder catalog
 	PreviewFunc  func(ctx context.Context, req PreviewRequest) (*vault.DeletePlan, error)
 	ExecuteFunc  func(ctx context.Context, plan *vault.DeletePlan, hard bool) (*vault.ExecResult, error)
 	ShutdownFunc func() // optional; enables POST /api/web/shutdown when non-nil
@@ -188,6 +189,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/favicon.ico", serveStatic(s.faviconICO, "image/x-icon"))
 
 	mux.Handle("/api/web/status", s.guard(http.MethodGet, s.handleStatus))
+	mux.Handle("/api/web/folders", s.guard(http.MethodPost, s.handleFolders))
 	mux.Handle("/api/web/preview", s.guard(http.MethodPost, s.handlePreview))
 	mux.Handle("/api/web/execute", s.guard(http.MethodPost, s.handleExecute))
 	mux.Handle("/api/web/shutdown", s.guard(http.MethodPost, s.handleShutdown))
@@ -195,7 +197,7 @@ func (s *Server) Handler() http.Handler {
 	return s.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Only exact static paths are allowed; anything else under / falls through 404.
 		switch r.URL.Path {
-		case "/", "/index.html", "/app.js", "/style.css", "/favicon.ico", "/api/web/status", "/api/web/preview", "/api/web/execute", "/api/web/shutdown":
+		case "/", "/index.html", "/app.js", "/style.css", "/favicon.ico", "/api/web/status", "/api/web/folders", "/api/web/preview", "/api/web/execute", "/api/web/shutdown":
 			mux.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
@@ -265,6 +267,31 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.deps.StatusFunc(r.Context())
 	writeJSON(w, http.StatusOK, st)
+}
+
+// handleFolders returns a read-only decrypted folder catalog (names + counts).
+// It never issues upstream write requests.
+func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
+	if s.isShuttingDown() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is shutting down"})
+		return
+	}
+	if s.deps.FoldersFunc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "folder listing is not configured"})
+		return
+	}
+	cat, err := s.deps.FoldersFunc(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": publicErrorMessage(err)})
+		return
+	}
+	if cat == nil {
+		cat = &vault.FolderCatalog{}
+	}
+	if cat.Folders == nil {
+		cat.Folders = []vault.FolderSummary{}
+	}
+	writeJSON(w, http.StatusOK, cat)
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {

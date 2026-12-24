@@ -258,6 +258,78 @@ func BuildPlan(dv *DecryptedVault, opts MatchOptions) (*DeletePlan, error) {
 	return plan, nil
 }
 
+// FolderSummary is one decrypted folder with its direct (non-cascaded) item count.
+type FolderSummary struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Depth       int    `json:"depth"`
+	CipherCount int    `json:"cipherCount"` // readable, non-trash ciphers directly in this folder
+}
+
+// FolderCatalog is a read-only overview of personal folders for browsing in
+// CLI (--list-folders) or WebUI (/api/web/folders). Contains names and counts only.
+type FolderCatalog struct {
+	Folders                  []FolderSummary `json:"folders"`
+	FolderCount              int             `json:"folderCount"`
+	TotalReadableCipherCount int             `json:"totalReadableCipherCount"` // sum of CipherCount across folders
+	UnfiledCipherCount       int             `json:"unfiledCipherCount"`       // readable non-trash ciphers without a folder
+	SkippedOrgCount          int             `json:"skippedOrgCount"`          // unreadable org ciphers (trash excluded)
+	SkippedUnreadableCount   int             `json:"skippedUnreadableCount"`   // unreadable personal ciphers (trash excluded)
+	TrashFilteredCount       int             `json:"trashFilteredCount"`       // ciphers in trash (excluded from counts)
+}
+
+// BuildFolderCatalog builds a sorted read-only folder overview from a decrypted
+// vault. Like deletion plans, trash items and undecryptable names are excluded
+// from item counts by default (and reported separately).
+func BuildFolderCatalog(dv *DecryptedVault) (*FolderCatalog, error) {
+	if dv == nil {
+		return nil, errors.New("vault is not unlocked")
+	}
+	knownFolders := make(map[string]bool, len(dv.Folders))
+	for _, f := range dv.Folders {
+		knownFolders[f.ID] = true
+	}
+
+	counts := make(map[string]int, len(dv.Folders))
+	cat := &FolderCatalog{Folders: make([]FolderSummary, 0, len(dv.Folders))}
+	for _, c := range dv.Ciphers {
+		if c.Deleted {
+			cat.TrashFilteredCount++
+			continue
+		}
+		if !c.NameDecrypted {
+			if c.OrganizationID != nil {
+				cat.SkippedOrgCount++
+			} else {
+				cat.SkippedUnreadableCount++
+			}
+			continue
+		}
+		if c.FolderID == nil {
+			cat.UnfiledCipherCount++
+			continue
+		}
+		if knownFolders[*c.FolderID] {
+			counts[*c.FolderID]++
+			cat.TotalReadableCipherCount++
+		}
+	}
+
+	for _, f := range dv.Folders {
+		cat.Folders = append(cat.Folders, FolderSummary{
+			ID:          f.ID,
+			Name:        f.Name,
+			Depth:       f.Depth,
+			CipherCount: counts[f.ID],
+		})
+	}
+	sort.Slice(cat.Folders, func(i, j int) bool {
+		return cat.Folders[i].Name < cat.Folders[j].Name
+	})
+	cat.FolderCount = len(cat.Folders)
+	return cat, nil
+}
+
 // ExecResult summarizes how far execution got (including partial failures).
 type ExecResult struct {
 	CiphersDeleted int  `json:"ciphersDeleted"`

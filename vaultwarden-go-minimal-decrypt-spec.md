@@ -279,4 +279,10 @@ type SyncResp struct {
    - 根目录 `Create-DesktopShortcut.ps1` 使用 `go build -trimpath -ldflags="-s -w -H windowsgui"` 构建 `dist/vw-prune.exe`（Windows GUI 子系统，双击无控制台窗口），并用 `WScript.Shell` 在桌面（`[Environment]::GetFolderPath('Desktop')`）创建 `vw-prune WebUI.lnk`：`TargetPath = dist\vw-prune.exe`，`Arguments = --web --open-browser`，`WorkingDirectory = <仓库根目录>`，`IconLocation = assets\vw-prune.ico,0`。
    - 因 Windows 默认双击 `.ps1` 打开记事本，另附纯 ASCII 的 `Create-DesktopShortcut.cmd`（UTF-8 BOM 的 `.ps1` 则兼容中文系统 PowerShell 5.1），供用户直接双击生成快捷方式。
    - `--open-browser`（仅允许与 `--web` 搭配）在监听端口就绪后通过 Win32 `ShellExecuteW`（verb=`open`）直接调起默认浏览器打开完整 `http://127.0.0.1:<port>/#token=...` URL，令牌仅由内存传递给浏览器，不落盘、不经过 `cmd`/`powershell` 中转。
-3. **WebUI 关闭服务按钮**：页面右上角提供「关闭服务」按钮，执行删除中禁用。点击并浏览器确认后调用 `POST /api/web/shutdown`（需有效 `X-VW-Token` 且同源 `Origin` 校验通过）。后端立即标记 `shuttingDown`、清空全部预览票据并拒绝后续业务请求（503），先返回 200 再在后台延迟触发 `ShutdownFunc`（清空会话密码与密钥内存、优雅关闭 HTTP Server 退出进程）。关闭后页面隐藏操作区并清空已展示的明文列表。
+3. **WebUI 关闭服务按钮**：页面右上角提供「关闭服务」按钮，执行删除中禁用。点击并浏览器确认后调用 `POST /api/web/shutdown`（需有效 `X-VW-Token` 且同源 `Origin` 校验通过）。后端立即标记 `shuttingDown`、清空全部预览票据并拒绝后续业务请求（503），先返回 200 再在后台延迟触发 `ShutdownFunc`（清空会话密码与密钥内存、优雅关闭 HTTP Server 退出进程）。关闭后页面隐藏操作区并清空已展示的明文列表（含文件夹目录面板）。
+
+### 8.6 文件夹目录浏览（免除回源客户端查路径）
+
+- 共享汇总逻辑 `vault.BuildFolderCatalog(dv)`：返回排序后的文件夹列表（`id`/`name`/`depth`/`cipherCount`）与汇总计数；`cipherCount` 为该文件夹直属的可读非回收站条目数（**不含子文件夹**），垃圾回收站条目、不可读个人条目与组织条目分别汇总到 `trashFilteredCount`、`skippedUnreadableCount`、`skippedOrgCount`。
+- CLI `--list-folders`：只读打印上述目录与计数，不执行删除（禁止与 `--target`/`--regex`/`--confirm` 混用），上游写请求数必须为 0。
+- WebUI `POST /api/web/folders`（经 `guard` 校验 token、Origin、POST 方法）与页面文件夹浏览面板：页面凭据就绪后自动加载目录，支持关键字过滤；「填入」仅设置目标输入框，`「预览」`仅触发既有 Dry-Run `/api/web/preview` 流程（级联匹配且只读），绝不直接触发执行删除。目录渲染全部使用 `textContent` 防 DOM XSS，服务关闭时清空目录数据与 DOM 节点。
