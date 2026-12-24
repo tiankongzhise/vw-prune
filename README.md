@@ -6,6 +6,26 @@
 
 > 当前状态：**功能已完整实现并通过单元测试与真实实例只读验证**。支持传统 V1 加密（Type 2 `AES-CBC-HMAC`）与 Bitwarden/Vaultwarden 现代 V2 加密（Type 7 `COSE_Encrypt0`、`XAES-256-GCM`、`XChaCha20-Poly1305`、`A256GCM` 用户密钥以及 V2 `SealedCipherBlob` 条目信封）。仓库启用 GitHub Actions CI，采用“功能分支 → PR → CI 通过 → 合并 main”的协作流程。
 
+## 形态修正（本分支新增：登录认证、加密机密存储与二级密码）
+
+为尽量消除明文保存密钥，WebUI 与机密管理流程已调整为：
+
+1. **`.env` 仅保存本地加密密钥（推荐自动生成）**：首次运行 `--web` 时若 `.env` 缺少 `VW_PRUNE_ENC_KEY`，程序会以 `crypto/rand` 生成 256 位随机密钥并写回 `.env`（权限 `0600`，永不打印密钥内容）。密钥与密文分离存放，**不会存入 SQLite**；也不会由登录密码/二级密码派生（原因见下方「密钥放置决策」）。
+2. **WebUI 登录 + 默认密码强制修改**：首次启动默认登录密码为 `admin`（数据库仅存 PBKDF2-SHA256 哈希，60 万次迭代）。使用 `admin` 登录后，服务端强制要求立即修改密码（`must_change_password` 门禁拦截所有其他接口），未修改前无法预览或删除；新密码至少 8 位且不能仍为 `admin`。登录会话令牌仅存在于浏览器 JS 内存中（`X-Auth-Token` 请求头），不写 Cookie/localStorage/URL。
+3. **机密信息改为在 WebUI 填写并按字段分类存储**：连接配置（`host`、`grant_type`、`scope`、`client_id`、`email`、`TargetName`）以明文存入本地 SQLite（`credentials_config` 表，属于非机密配置）；真正的机密字段用 `.env` 中的密钥以 **AES-256-GCM**（随机 nonce + 字段 AAD 绑定）加密后存入同一张表：`client_secret` 始终加密存 SQLite；主密码在「SQLite 模式」下加密存 SQLite，在「Windows 凭据管理器模式」下改为写入指定 `TargetName` 的 Windows 通用凭据（`UserName`=邮箱，`CredentialBlob`=UTF-16LE 主密码，通过 `advapi32.dll` 的 `CredWriteW` 写入），此时 SQLite 完全不保存主密码（也不保存其密文）。所有机密字段保存后永不回显。详见「配置与凭据 → 数据存放位置」。
+4. **二级密码（删除确认专用）**：登录后须在「设置 → 二级密码」中设置独立二级密码（至少 8 位，PBKDF2-SHA256 哈希存储）。WebUI 执行任何软/硬删除时，服务端在消耗一次性预览票据之前校验二级密码；输错不会作废预览票据，但连续 5 次失败会锁定 1 分钟。CLI 真实删除同样必须提供 `--secondary-password`（或环境变量 `VW_PRUNE_SECONDARY_PASSWORD`，或在终端交互输入）。
+
+### 密钥放置决策：为什么选「`.env` 自动生成随机密钥 + SQLite 存密文」
+
+| 方案 | 结论 | 原因 |
+| :--- | :--- | :--- |
+| **`.env` 自动生成 256 位随机密钥（采用）** | ✅ | 密钥与密文分文件存放，单独泄露/拷贝 `vw-prune.db` 无法解密机密；随机 256 位密钥强度远高于任何人类密码，离线爆破不可行；改登录密码/改二级密码无需重新加密机密；CLI 与 WebUI 共用同一套机密存储，CLI 预览无需输入 WebUI 登录密码。 |
+| 密钥存进 SQLite | ❌ | 密钥和密文同库，数据库文件一旦被备份/复制/同步泄露即等于明文泄露，加密失去意义。 |
+| 用登录密码派生密钥（无 `.env` 密钥） | ❌ | 首次默认密码是公开的 `admin`；人类密码熵低，DB 泄露后易被离线字典攻击；修改登录密码必须重加密全部机密，忘记密码则机密永久丢失；CLI 也必须先输入 WebUI 登录密码才能解密。 |
+| 用二级密码派生密钥 | ❌ | 二级密码职责是「删除确认」，与存储加密解耦才能独立轮换；用户可能先填机密、后设二级密码，存在顺序依赖；同样面临人类密码熵低与忘记即丢失的问题。 |
+
+> 注意：`.env` 中的 `VW_PRUNE_ENC_KEY` 是解密 SQLite 机密的唯一钥匙，请确保 `.env` 不被提交（已在 `.gitignore` 中）并妥善备份；若丢失该文件，需在 WebUI 中重新填写机密信息。如果本机存在其他可读取你用户目录文件的恶意程序，应依赖操作系统账户隔离/磁盘加密（BitLocker 等）保护 `.env` 与 `vw-prune.db`。
+
 ## 功能与范围
 
 - **最小解密链路**：仅需 OAuth `access_token` 调 API，配合仅在内存中使用的 `email` + `masterPassword` 派生密钥，解密个人文件夹名与条目名。
@@ -26,24 +46,25 @@ Vaultwarden 为零知识端到端加密：`access_token` 只能鉴权 HTTP API�
 - `email` 与 `masterPassword` 仅用于在内存中派生 `MasterKey` -> `StretchedMasterKey` -> `UserKey`，**禁止落盘或打印日志**。
 - 所有 `type == 2`（`AesCbc256_HmacSha256_B64`）密文**先做 HMAC-SHA256 常量时间验签**，验签失败立即报错（主密码错误会在解密 `profile.key` 时即被拦截）；Type 7 AEAD 密文全部经过认证标签校验与 AAD 绑定。
 - `.env` 已被 `.gitignore` 忽略，切勿提交真实凭据。更多实现约束见 [AGENTS.md](AGENTS.md)。
-- **WebUI 安全边界**：默认仅监听 `127.0.0.1`（本机回环），启动时生成随机会话令牌（通过 URL fragment 传递给页面，之后以请求头携带并常量时间校验）；密码、密钥与 `access_token` 永不下发到浏览器；删除接口在服务端强制校验 `YES` 与一次性预览票据；前端渲染解密名称一律使用 `textContent` 防 DOM XSS。
+- **WebUI 安全边界**：默认仅监听 `127.0.0.1`（本机回环），启动时生成随机会话令牌（通过 URL fragment 传递给页面，之后以请求头携带并常量时间校验）；登录后使用独立的内存会话令牌 `X-Auth-Token`，默认密码 `admin` 登录后强制立即改密；密码、密钥与 `access_token` 永不下发到浏览器；删除接口在服务端强制校验登录会话、`YES`、二级密码与一次性预览票据；前端渲染解密名称一律使用 `textContent` 防 DOM XSS。
 
 ## 配置与凭据
 
-程序从 `.env` 与 Windows 凭据管理器（Credential Manager）读取所需机密信息，不需要把密码写进命令行参数。
+程序优先使用 WebUI 填写并加密保存的机密信息；也兼容旧版 `.env` + Windows 凭据管理器模式（作为回退）。
 
-### 1. `.env`（OAuth2 与服务地址）
+### 1. `.env`（本地加密密钥 + 可选旧版回退配置）
 
 参考 [.env.example](.env.example) 创建本地 `.env`：
 
 | 键名 | 说明 |
 | :--- | :--- |
-| `host` | Vaultwarden 服务基础地址（`{BASE_URL}`，使用 HTTPS，末尾不带 `/`） |
-| `grant_type` | OAuth2 授权类型，当前环境为 `client_credentials` |
-| `scope` | OAuth2 scope，当前环境为 `api` |
-| `client_id` | OAuth2 客户端 ID（个人 API Key 场景形如 `user.<uuid>`） |
-| `client_secret` | OAuth2 客户端密钥（**机密，禁止回显或提交**） |
-| `target_name` | Windows 凭据管理器中存放邮箱与主密码的**通用凭据（Generic Credential）目标名称** |
+| `VW_PRUNE_ENC_KEY` | **本地机密加密密钥**（推荐留空，首次启动 `--web` 自动生成 64 位 hex 随机密钥并写回；也可自行填写 64 位 hex、32 字节 base64 或口令字符串）。用于对 SQLite 中保存的机密做 AES-256-GCM 加密，永不显示、永不入库 |
+| `host` | （可选旧版回退）Vaultwarden 服务基础地址（`{BASE_URL}`，HTTPS，末尾不带 `/`） |
+| `grant_type` | （可选旧版回退）OAuth2 授权类型，默认 `client_credentials` |
+| `scope` | （可选旧版回退）OAuth2 scope，默认 `api` |
+| `client_id` | （可选旧版回退）OAuth2 客户端 ID（个人 API Key 场景形如 `user.<uuid>`） |
+| `client_secret` | （可选旧版回退）OAuth2 客户端密钥（**机密，禁止回显或提交**） |
+| `target_name` | （可选旧版回退）Windows 凭据管理器中存放邮箱与主密码的**通用凭据（Generic Credential）目标名称** |
 
 工具通过 `POST {host}/identity/connect/token` 获取 `access_token`。针对新版 Vaultwarden 服务端，客户端已内置以下兼容处理：
 
@@ -51,9 +72,29 @@ Vaultwarden 为零知识端到端加密：`access_token` 只能鉴权 HTTP API�
 2. 所有 API 请求携带 **`Bitwarden-Client-Version: 2026.12.0`** 请求头（服务端强制最低客户端版本校验，版本过低返回 `invalid_client_version`）。
 3. 客户端缓存 token 并按 `expires_in - 60s` 余量自动刷新，避免频繁请求 token 接口触发服务端 **HTTP 429 限流**。
 
-### 2. Windows 凭据管理器（邮箱与主密码）
+### 2. WebUI 机密填写（推荐主路径）
 
-`.env` 中的 `target_name` 指向一条 Generic Credential：
+登录 WebUI 后在「设置 → 机密信息」填写连接配置与凭据。各字段的实际存放位置如下：
+
+| 数据项 | 存放位置 | 保存形式 |
+| :--- | :--- | :--- |
+| `host`、`grant_type`、`scope`、`client_id`、`email`、`TargetName` | 本地 SQLite `vw-prune.db`（`credentials_config` 表） | **明文**（连接配置，不属于机密） |
+| `client_secret` | 本地 SQLite `vw-prune.db`（`client_secret_enc` 列） | **AES-256-GCM 密文**（密钥为 `.env` 中 `VW_PRUNE_ENC_KEY`；随机 nonce + 字段 AAD） |
+| 主密码（SQLite 模式） | 本地 SQLite `vw-prune.db`（`master_password_enc` 列） | **AES-256-GCM 密文**（同上） |
+| 主密码（Windows 凭据模式） | Windows 凭据管理器（指定 `TargetName`） | 系统凭据保护；**SQLite 不保存主密码，也不保存其密文** |
+| 登录密码、二级密码 | 本地 SQLite `vw-prune.db`（`app_meta` 表） | PBKDF2-SHA256（60 万次迭代、随机盐）哈希，不可逆 |
+| `VW_PRUNE_ENC_KEY` | 项目目录 `.env` 文件 | 明文 64 位 hex 随机密钥；**不写入 SQLite** |
+
+「主密码存放位置」只影响主密码：`client_secret` 在任何模式下都以 `.env` 密钥加密存入 SQLite。
+
+- **本地 SQLite 加密（默认）**：主密码与 `client_secret` 均以 `.env` 密钥加密后写入 `vw-prune.db`，数据库内不存在这两个字段的明文。
+- **Windows 凭据管理器**：必须明确填写 `TargetName`。程序调用 `advapi32.dll!CredWriteW` 将 `UserName=email`、`CredentialBlob=UTF-16LE(master password)` 写入该通用凭据；此时主密码不写入 SQLite。若主密码留空则复用该 `TargetName` 下已有凭据（不会覆盖），并校验已有凭据 `UserName` 与所填邮箱一致。
+
+> 若 `.env` 仍保留旧版明文机密字段（`client_secret`、`target_name` 等），它们仅作为 WebUI 尚未保存时的回退；WebUI 保存后程序优先使用 SQLite 中的配置。此时「设置 → 机密信息」的「数据实际存放在哪里？」区域会给出提示与 **「清除 .env 旧版明文机密字段」** 按钮：点击并确认后仅删除 `.env` 中的 `client_secret` 与 `target_name` 行，保留 `VW_PRUNE_ENC_KEY` 及其他配置行；未在 WebUI 保存完整配置前后端会拒绝清理，避免丢失回退配置。
+
+### 3. Windows 凭据管理器（可选旧版回退或 WebUI Windows 凭据模式）
+
+`target_name`（或 WebUI 填写的 `TargetName`）指向一条 Generic Credential：
 
 - `UserName` 字段 = 登录邮箱（`email`）
 - `CredentialBlob` = 主密码（`masterPassword`，Windows 下按 UTF-16LE 存储的字节，读取后去除末尾 NUL 并仅在内存中使用）
@@ -68,7 +109,7 @@ cmdkey /generic:<target_name> /user:<your_email> /pass:<your_master_password>
 
 ### 依赖（Go 1.22+）
 
-仅使用 Go 标准库与官方扩展库 `golang.org/x/crypto`（`pbkdf2`、`argon2`、`hkdf`、`chacha20poly1305`）及间接传递依赖 `golang.org/x/sys`。Windows 凭据读取使用标准库 `syscall` 调用 `advapi32.dll` 的 `CredReadW` / `CredFree`，不引入额外第三方依赖。不依赖 `bw` CLI、`openssl` 等外部进程。
+使用 Go 标准库、`golang.org/x/crypto`（`pbkdf2`、`argon2`、`hkdf`、`chacha20poly1305`）以及纯 Go SQLite 驱动 `modernc.org/sqlite`（无需 CGO，保持 `CGO_ENABLED=0` 单文件静态编译与跨平台交叉编译）。Windows 凭据读写使用标准库 `syscall` 调用 `advapi32.dll` 的 `CredReadW` / `CredWriteW` / `CredFree`，不引入额外第三方依赖。不依赖 `bw` CLI、`openssl` 等外部进程。
 
 ### API 清单
 
@@ -120,10 +161,12 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 | `--target <路径>` | 空 | 目标文件夹路径前缀（与 `--regex` 互斥） |
 | `--regex <正则>` | 空 | 按文件夹路径正则匹配（与 `--target` 互斥） |
 | `--env-file <路径>` | `.env` | 指定 `.env` 文件路径 |
+| `--db <路径>` | `vw-prune.db` | 本地 SQLite 数据库路径（保存登录/二级密码哈希与加密机密） |
+| `--secondary-password <密码>` | 空 | CLI 真实删除所需的二级密码（也可用环境变量 `VW_PRUNE_SECONDARY_PASSWORD`；未提供时在终端提示输入） |
 | `--include-deleted` | `false` | 包含已在回收站（`deletedDate != null`）中的条目 |
 | `--hard` | `false` | 彻底硬删除（默认软删除移入回收站） |
 | `--dry-run` | `true` | 仅预览；设为 `--dry-run=false` 时进入终端交互确认（输入精确 `YES`） |
-| `--confirm` | `false` | 跳过 Dry-Run 与交互确认，直接执行删除 |
+| `--confirm` | `false` | 跳过 Dry-Run 与交互确认，直接执行删除（仍需二级密码校验） |
 | `--web` | `false` | 启动内嵌 WebUI（不能与 `--target`/`--regex` 同用） |
 | `--open-browser` | `false` | WebUI 启动后自动在系统默认浏览器中打开带令牌访问 URL（仅可与 `--web` 同用） |
 | `--listen <addr>` | `127.0.0.1:0` | WebUI 监听地址（仅回环地址默认允许） |
@@ -154,8 +197,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 安全防呆规则：
 
 1. 默认 `--dry-run=true`，不发起任何写请求。
-2. 只有显式传入 `--confirm`，或 `--dry-run=false` 后在终端输入精确大写 `YES`（不接受 `yes`/`y`），才会执行删除。
-3. 默认排除已在回收站的条目，除非显式指定 `--include-deleted`。
+2. 只有显式传入 `--confirm`，或 `--dry-run=false` 后在终端输入精确大写 `YES`（不接受 `yes`/`y`），才会进入删除确认。
+3. **真实删除必须通过二级密码校验**（`--secondary-password` / `VW_PRUNE_SECONDARY_PASSWORD` / 终端交互输入；二级密码在 WebUI「设置 → 二级密码」中设置并仅存 PBKDF2 哈希）。校验失败直接报错退出且零写请求。
+4. 默认排除已在回收站的条目，除非显式指定 `--include-deleted`。
 
 ### WebUI 模式
 
@@ -169,15 +213,19 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 ./vw-prune --web --listen 127.0.0.1:18080
 ```
 
-启动后终端会打印一个带会话令牌的本地地址（形如 `http://127.0.0.1:<port>/#token=...`），复制到本机浏览器打开即可。页面分为三步：
+启动后终端会打印一个带会话令牌的本地地址（形如 `http://127.0.0.1:<port>/#token=...`），复制到本机浏览器打开即可。首次启动会自动生成 `.env` 加密密钥（若缺失）并初始化 SQLite 数据库；页面流程如下：
 
-1. **状态确认**：自动读取 `.env`（OAuth 参数与 `target_name`）和 Windows 凭据管理器，显示服务地址、凭据就绪状态与脱敏邮箱（如 `a***@domain`），不显示、不回填任何密码。
-2. **浏览文件夹与条件预览（Dry-Run）**：页面内置**当前仓库文件夹浏览面板**——进入页面且凭据就绪后会自动从 Vaultwarden 只读同步并解密出全部个人文件夹（也可点「加载 / 刷新我的文件夹列表」手动刷新），显示每个文件夹路径与本级直接条目数，支持关键字实时筛选。不需要再回原密码管理器查路径：
+1. **登录与强制改密**：首次启动默认登录密码为 `admin`。使用 `admin` 登录后页面强制进入改密界面，必须设置至少 8 位的新登录密码（不能仍为 `admin`）才能继续；服务端同样拦截所有未改密会话。登录会话令牌仅保存在当前页面内存，可随时「退出登录」或「关闭服务」。
+2. **页面分区**：顶部导航分为「清理工作台」与「设置」两个页面，避免单页过长。「设置」内再分为「机密信息」「登录密码」「二级密码」三个标签页；机密信息与密码属于低频操作，不占用常规工作台。
+3. **机密信息配置（设置 → 机密信息）**：仅在首次使用或更换凭据时填写。页面直接展示「数据实际存放在哪里？」对照表与当前已保存状态；连接配置（host、grant_type、scope、client_id、email）明文存 SQLite，`client_secret` 始终用 `.env` 密钥加密存 SQLite，主密码可选择「本地 SQLite 加密」或「Windows 凭据管理器（必填 TargetName，SQLite 不保存主密码）」。保存后界面不回显任何机密；若检测到 `.env` 中仍保留旧版明文机密字段，会给出提示与「清除 .env 旧版明文机密字段」按钮（确认后仅删除 `.env` 的 `client_secret` 与 `target_name` 行）。
+4. **密码设置（设置 → 登录密码 / 二级密码）**：可修改登录密码；设置或修改独立的二级密码（至少 8 位）。执行任何删除前必须先设置二级密码。
+5. **工作台状态条**：工作台顶部仅显示精简状态：凭据是否就绪、主密码存放位置（SQLite 加密 / Windows 凭据 + SQLite 加密 / 旧版 .env 回退）、二级密码是否已设置、服务地址；未配置凭据或未设置二级密码时给出前往对应设置页的按钮，不显示任何密码。
+6. **浏览文件夹与条件预览（Dry-Run）**：凭据就绪后自动从 Vaultwarden 只读同步并解密出全部个人文件夹（也可点「加载 / 刷新我的文件夹列表」手动刷新），显示每个文件夹路径与本级直接条目数，支持关键字实时筛选：
    - 点某行的 **「填入」**：把该文件夹路径填入匹配目标（前缀模式）；
    - 点某行的 **「预览」**：直接为该文件夹生成 Dry-Run 预览（自动级联包含子文件夹），并滚动到预览结果区域；仍然保持 Dry-Run 只读，不会直接执行删除。
    
    也可以在下方手动输入前缀或切换正则模式，选择是否包含回收站条目后点击预览。预览结果会列出命中的文件夹列表、条目总数、条目名称以及跳过的组织/不可读条目数。
-3. **确认执行**：核对预览结果后，在页面确认框手动输入精确大写 `YES` 并点击执行；后端再次强制校验会话令牌、`YES` 文本与一次性预览票据（默认 5 分钟 TTL、用后即焚防重放）后才真正分批调用上游删除接口。
+7. **确认执行**：核对预览结果后，在页面确认框输入**二级密码**并输入精确大写 `YES` 后点击执行；后端依次强制校验登录会话、`YES` 文本、二级密码与一次性预览票据（默认 5 分钟 TTL、用后即焚防重放）后才真正分批调用上游删除接口。二级密码错误不会消耗预览票据，可修正后重试（连续失败 5 次锁定 1 分钟）。
 
 ### 桌面快捷方式（Windows 后台静默运行）与一键关闭
 
@@ -201,10 +249,11 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o vw-
 ├── main.go                            # CLI 入口、flag 解析、交互确认与 WebUI 生命周期
 ├── main_test.go                       # CLI 与 WebUI 启动/关闭集成测试
 ├── internal/
-│   ├── config/                        # .env 解析与必填校验
-│   ├── cred/                          # Windows CredReadW 凭据读取（UTF-16LE 解码）与跨平台桩
+│   ├── config/                        # .env 解析、VW_PRUNE_ENC_KEY 自动生成与回写
+│   ├── cred/                          # Windows CredReadW / CredWriteW 凭据读写（UTF-16LE）与跨平台桩
+│   ├── store/                         # 本地 SQLite：默认 admin 哈希、二级密码哈希、AES-256-GCM 加密机密
 │   ├── vault/                         # 核心：KDF、HKDF、Type 2 / Type 7、XAES、CBOR、CoseKey、CipherBlob、Client、匹配与删除
-│   ├── webui/                         # 内嵌 WebUI HTTP 服务、安全中间件、一次性预览票据与静态资源
+│   ├── webui/                         # 内嵌 WebUI HTTP 服务、登录会话/强制改密/二级密码门禁、安全中间件、一次性预览票据与静态资源
 │   └── testutil/                      # 测试专用模拟 Vaultwarden（httptest，合成随机密钥）
 ├── .github/workflows/ci.yml           # GitHub Actions CI（测试 + 交叉编译 + ci-passed 汇总检查）
 ├── Create-DesktopShortcut.ps1 / .cmd  # 构建 -H windowsgui 静默版本并创建桌面快捷方式
@@ -229,7 +278,7 @@ gofmt -l .
 go vet ./...
 ```
 
-测试全部基于 `internal/testutil` 的内存模拟服务与随机合成密钥，**严禁对真实生产 Vaultwarden 实例执行真实删除测试**。覆盖内容包括：HKDF-Expand 已知向量与 `hkdf.New` 区分、PBKDF2/Argon2id 派生、Type 2 往返与 MAC/CT/填充篡改拒绝、XAES-256-GCM 官方 C2SP 向量、Type 7 三种算法往返与篡改/错密钥/错 kid 拒绝、`CoseKey` 填充解析、V2 `SealedCipherBlob` 完整解包与不可读条目跳过保护、`EnsureToken` 缓存、500 分批与深度降序、上游失败早停、WebUI 鉴权/Origin/安全头/一次性票据与 `YES` 校验、CLI Dry-Run 默认行为。
+测试全部基于 `internal/testutil` 的内存模拟服务与随机合成密钥，**严禁对真实生产 Vaultwarden 实例执行真实删除测试**。覆盖内容包括：HKDF-Expand 已知向量与 `hkdf.New` 区分、PBKDF2/Argon2id 派生、Type 2 往返与 MAC/CT/填充篡改拒绝、XAES-256-GCM 官方 C2SP 向量、Type 7 三种算法往返与篡改/错密钥/错 kid 拒绝、`CoseKey` 填充解析、V2 `SealedCipherBlob` 完整解包与不可读条目跳过保护、`EnsureToken` 缓存、500 分批与深度降序、上游失败早停、WebUI 鉴权/Origin/安全头/一次性票据与 `YES` 校验、CLI Dry-Run 默认行为；以及本分支新增的 `.env` 密钥自动生成与回写、SQLite 默认 `admin` 哈希与强制改密、登录/二级密码限流、机密 AES-256-GCM 加密落盘（原始 DB 文件不含明文）、Windows 凭据写入/复用与 TargetName 校验、删除前二级密码校验（WebUI 与 CLI）。
 
 ## CI 与分支协作规范（重要）
 

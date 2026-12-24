@@ -29,6 +29,15 @@ go.work.sum
 # env file
 .env
 
+# Local SQLite database (auth hashes + encrypted secrets) and WAL side files
+vw-prune.db
+vw-prune.db-*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
 # Editor/IDE
 # .idea/
 # .vscode/
