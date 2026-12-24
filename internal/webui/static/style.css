@@ -19,8 +19,8 @@ body {
 .header {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  gap: 16px;
+  align-items: center;
+  gap: 14px 16px;
   margin-bottom: 20px;
 }
 
@@ -28,6 +28,7 @@ body {
   display: flex;
   align-items: center;
   gap: 14px;
+  min-width: 0;
 }
 
 .brand-icon {
@@ -52,7 +53,6 @@ body {
   border: 1px solid #fca5a5;
   font-weight: 600;
   white-space: nowrap;
-  margin-top: 4px;
 }
 
 .shutdown-btn:hover:not(:disabled) {
@@ -215,31 +215,75 @@ select {
 
 button {
   padding: 9px 16px;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 6px;
   font-size: 14px;
+  font-weight: 500;
   cursor: pointer;
   background: #3e4c59;
   color: #ffffff;
-}
-
-button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 button.primary {
   background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+button.primary:hover:not(:disabled) {
+  background: #1e40af;
+  border-color: #1e40af;
 }
 
 button.secondary {
-  background: #52606d;
-  padding: 6px 12px;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  padding: 7px 12px;
   font-size: 13px;
+  font-weight: 600;
+}
+
+button.secondary:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #0f172a;
 }
 
 button.danger {
   background: #b91c1c;
+  border-color: #b91c1c;
+}
+
+button.danger:hover:not(:disabled) {
+  background: #991b1b;
+  border-color: #991b1b;
+}
+
+/* Disabled is the ONLY grey state, so enabled buttons never look disabled. */
+button:disabled,
+button.primary:disabled,
+button.secondary:disabled,
+button.danger:disabled,
+.folder-browser-bar button.secondary:disabled {
+  opacity: 1;
+  background: #e2e8f0;
+  color: #94a3b8;
+  border-color: #e2e8f0;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.folder-browser-bar button.secondary {
+  color: #1d4ed8;
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.folder-browser-bar button.secondary:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: #60a5fa;
+  color: #1e40af;
 }
 
 .row {
@@ -378,27 +422,52 @@ th {
 /* ---------- Top navigation ---------- */
 .main-nav {
   display: flex;
-  gap: 6px;
+  gap: 4px;
   align-items: center;
   margin-left: auto;
-  align-self: center;
+  padding: 3px;
+  background: #e8edf3;
+  border-radius: 9px;
 }
 
 button.nav-btn {
+  height: 30px;
+  padding: 0 15px;
+  border-radius: 6px;
   background: transparent;
-  color: #334155;
-  border: 1px solid transparent;
-  padding: 7px 14px;
+  color: #475569;
   font-weight: 600;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
 }
 
-button.nav-btn:hover {
-  background: #e2e8f0;
+button.nav-btn:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.75);
+  color: #0f172a;
 }
 
 button.nav-btn.active {
   background: #1d4ed8;
   color: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.15);
+}
+
+.header-actions button {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.header-actions button.secondary {
+  padding: 0 14px;
+  font-size: 14px;
 }
 
 /* ---------- Workspace status strip ---------- */
@@ -468,6 +537,18 @@ button.nav-btn.active {
   margin-left: auto;
 }
 
+button.secondary.status-refresh {
+  color: #1d4ed8;
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+button.secondary.status-refresh:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: #60a5fa;
+  color: #1e40af;
+}
+
 .status-line {
   margin: 8px 0 0;
 }
@@ -502,17 +583,21 @@ button.nav-btn.active {
 }
 
 button.tab-btn {
-  background: #e2e8f0;
-  color: #1e293b;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
   font-weight: 600;
 }
 
 button.tab-btn:hover:not(.active) {
-  background: #cbd5e1;
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #0f172a;
 }
 
 button.tab-btn.active {
   background: #1d4ed8;
+  border-color: #1d4ed8;
   color: #ffffff;
 }
 
@@ -639,17 +724,18 @@ button.btn-xs {
   font-size: 12px;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 860px) {
   .header {
     flex-wrap: wrap;
   }
 
   .main-nav {
     order: 3;
-    width: 100%;
     margin-left: 0;
   }
+}
 
+@media (max-width: 640px) {
   .saved-state-grid {
     grid-template-columns: 1fr;
   }
