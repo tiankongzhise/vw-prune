@@ -120,6 +120,71 @@ body {
   font-weight: 500;
 }
 
+.folder-browser {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-bottom: 18px;
+}
+
+.folder-browser-bar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.folder-filter {
+  flex: 1;
+  min-width: 200px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.catalog-summary {
+  margin: 8px 0 10px;
+  line-height: 1.6;
+}
+
+.folder-catalog-scroll {
+  max-height: 300px;
+  overflow-y: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.num-col {
+  width: 90px;
+  text-align: right;
+}
+
+.act-col {
+  width: 150px;
+}
+
+button.btn-xs {
+  padding: 4px 10px;
+  font-size: 12px;
+  margin-right: 6px;
+  background: #e2e8f0;
+  color: #1e293b;
+}
+
+button.btn-xs:hover {
+  background: #cbd5e1;
+}
+
+button.btn-xs.preview-link {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+
+button.btn-xs.preview-link:hover {
+  background: #1e40af;
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: 180px 1fr;

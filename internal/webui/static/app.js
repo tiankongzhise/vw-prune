@@ -17,6 +17,8 @@
   var currentHard = false;
   var executing = false;
   var shuttingDown = false;
+  var folderCatalog = [];
+  var loadingFolders = false;
 
   function el(id) { return document.getElementById(id); }
 
@@ -87,8 +89,92 @@
       setText('status-cred', st.credentialFound ? '已找到并加载到内存' : '未找到或读取失败');
       setText('status-email', maskOrDash(st.maskedEmail));
       setText('status-msg', st.message || '');
+      if (st.envLoaded && st.credentialFound && folderCatalog.length === 0 && !loadingFolders) {
+        loadFolderCatalog();
+      }
     } catch (err) {
       setText('status-msg', '状态读取失败：' + err.message);
+    }
+  }
+
+  function renderFolderCatalog() {
+    var kw = el('folder-filter').value.trim().toLowerCase();
+    var tbody = el('folders-catalog-body');
+    clearNode(tbody);
+    var shown = 0;
+    folderCatalog.forEach(function (f) {
+      var name = f.name == null ? '' : String(f.name);
+      if (kw && name.toLowerCase().indexOf(kw) === -1) { return; }
+      shown++;
+
+      var tr = document.createElement('tr');
+      tr.appendChild(makeCell(name));
+      var tdCount = makeCell(f.cipherCount || 0);
+      tdCount.className = 'num-col';
+      tr.appendChild(tdCount);
+
+      var tdAct = document.createElement('td');
+      tdAct.className = 'act-col';
+      var btnFill = document.createElement('button');
+      btnFill.type = 'button';
+      btnFill.className = 'btn-xs';
+      btnFill.textContent = '填入';
+      btnFill.title = '将此文件夹路径填入匹配条件';
+      btnFill.addEventListener('click', function () { applyFolderTarget(name); });
+
+      var btnPrev = document.createElement('button');
+      btnPrev.type = 'button';
+      btnPrev.className = 'btn-xs preview-link';
+      btnPrev.textContent = '预览';
+      btnPrev.title = '直接为该文件夹生成 Dry-Run 预览（含子文件夹级联）';
+      btnPrev.addEventListener('click', function () { previewFolderDirectly(name); });
+
+      tdAct.appendChild(btnFill);
+      tdAct.appendChild(btnPrev);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+    setText('folders-catalog-summary',
+      '共 ' + folderCatalog.length + ' 个文件夹' + (kw ? '，当前筛选显示 ' + shown + ' 个' : '') +
+      '。提示：「本级条目」仅统计该文件夹直属的可读非回收站条目；点「预览」会按路径前缀自动级联包含所有子文件夹，仍只读不会删除。');
+  }
+
+  async function loadFolderCatalog() {
+    if (!sessionToken || shuttingDown || loadingFolders) { return; }
+    loadingFolders = true;
+    el('btn-load-folders').disabled = true;
+    setText('folders-catalog-msg', '正在从 Vaultwarden 同步并解密文件夹列表（只读，不会删除任何数据）…');
+    try {
+      var data = await apiFetch('/api/web/folders', 'POST', {});
+      folderCatalog = Array.isArray(data.folders) ? data.folders : [];
+      show('folders-catalog-wrap', true);
+      show('folder-filter', true);
+      setText('folders-catalog-msg', folderCatalog.length === 0 ? '当前仓库中没有个人文件夹。' : '文件夹列表已加载（仅显示在本地浏览器内存中）。点击右侧「填入」或「预览」即可选择目标：');
+      renderFolderCatalog();
+    } catch (err) {
+      setText('folders-catalog-msg', '文件夹列表加载失败：' + err.message + '（可点击上方按钮重试，或手动在下方输入路径）');
+    } finally {
+      loadingFolders = false;
+      el('btn-load-folders').disabled = false;
+    }
+  }
+
+  function applyFolderTarget(name) {
+    if (shuttingDown || executing) { return; }
+    resetPreview();
+    el('target').value = name;
+    el('mode').value = 'prefix';
+    setText('preview-msg', '已填入文件夹路径「' + name + '」。核对无误后点击下方「生成预览（Dry-Run，只读）」。');
+  }
+
+  async function previewFolderDirectly(name) {
+    if (shuttingDown || executing) { return; }
+    resetPreview();
+    el('target').value = name;
+    el('mode').value = 'prefix';
+    await runPreview();
+    if (currentPreviewId) {
+      el('preview-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }
 
@@ -101,10 +187,15 @@
 
   function showServiceClosed() {
     currentPreviewId = null;
+    folderCatalog = [];
     el('confirm-input').value = '';
     el('target').value = '';
+    el('folder-filter').value = '';
     clearNode(el('folders-list'));
     clearNode(el('ciphers-body'));
+    clearNode(el('folders-catalog-body'));
+    show('folders-catalog-wrap', false);
+    show('folder-filter', false);
     show('token-panel', false);
     show('app-body', false);
     show('closed-card', true);
@@ -251,6 +342,8 @@
     }
   });
   el('btn-refresh-status').addEventListener('click', loadStatus);
+  el('btn-load-folders').addEventListener('click', loadFolderCatalog);
+  el('folder-filter').addEventListener('input', renderFolderCatalog);
   el('btn-preview').addEventListener('click', runPreview);
   el('confirm-input').addEventListener('input', updateExecuteButton);
   el('btn-execute').addEventListener('click', runExecute);

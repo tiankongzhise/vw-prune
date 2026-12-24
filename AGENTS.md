@@ -129,6 +129,7 @@ type SyncCipher struct {
 ### 6.3 本地 API 与一次性预览票据
 
 - `GET /api/web/status`：只返回非敏感状态（`host`、`.env` 是否可读、`target_name` 对应凭据是否存在、脱敏邮箱如 `a***@domain`）。**绝不返回密码、client_secret、access_token**。默认后端按需从 `.env` + Windows 凭据管理器在服务端内存加载凭据，页面无需用户重复输入密码。
+- `POST /api/web/folders`（可选，`Dependencies.FoldersFunc` 非空时启用）：只读拉取当前解密视图并调用 `vault.BuildFolderCatalog(dv)` 返回文件夹路径列表与本级直接条目数（不含回收站与不可读条目计数，另附汇总计数）。**绝不发起任何上游写请求**；受 `X-VW-Token` 与 `Origin` 保护，服务关闭中返回 `503`。
 - `POST /api/web/preview`：Body 为 `{target, mode, includeDeleted}`（`mode` 为 `"prefix"` 或 `"regex"`）。在服务端内存完成取 token、prelogin、sync、解密与匹配，返回 `previewId`、匹配文件夹（id/明文名/深度）、匹配条目数、条目明细（id/名称/所属文件夹路径）、跳过的组织条目数。**预览绝不调用任何写接口。**
 - 删除计划缓存（仅内存，带互斥锁保护）：`map[string]*Plan`，`Plan` 记录 Cipher ID 列表、按深度降序排好的 Folder ID 列表、`includeDeleted` 元信息、创建时间与过期时间（5 分钟 TTL）。
 - `POST /api/web/execute`：Body 为 `{previewId, confirmText, hard}`。必须**同时**满足：

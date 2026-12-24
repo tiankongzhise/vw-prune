@@ -383,3 +383,75 @@ func TestFaviconAndShutdownEndpoint(t *testing.T) {
 		t.Fatalf("expected ShutdownFunc called exactly once, got %d", calls)
 	}
 }
+
+func TestFoldersEndpointReadOnlyAndGuarded(t *testing.T) {
+	fv, err := testutil.NewFakeVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fv.Close()
+	f1, f2 := "f1", "f2"
+	_ = fv.AddFolder(f1, "work")
+	_ = fv.AddFolder(f2, "work/sub")
+	_ = fv.AddCipher("c1", &f1, nil, "item-1", false)
+	_ = fv.AddCipher("c2", &f2, nil, "item-2", false)
+	orgID := "org-1"
+	_ = fv.AddOrgCipherUndecryptable("c-org", &f1, &orgID)
+
+	srv, err := webui.NewServer(testToken, webui.Dependencies{
+		FoldersFunc: func(ctx context.Context) (*vault.FolderCatalog, error) {
+			client := vault.NewClient(fv.Server.URL, fv.Server.Client())
+			client.SetToken(fv.AccessToken)
+			dv, err := vault.OpenVault(ctx, client, fv.Email, fv.Password)
+			if err != nil {
+				return nil, err
+			}
+			defer dv.Clear()
+			return vault.BuildFolderCatalog(dv)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, tok, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://127.0.0.1:54321/api/web/folders", strings.NewReader("{}"))
+		r.Host = "127.0.0.1:54321"
+		if tok != "" {
+			r.Header.Set("X-VW-Token", tok)
+		}
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	if w := call(http.MethodPost, "", "http://127.0.0.1:54321"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token expected 401, got %d", w.Code)
+	}
+	if w := call(http.MethodPost, testToken, "https://evil.example.com"); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin expected 403, got %d", w.Code)
+	}
+	if w := call(http.MethodGet, testToken, ""); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET expected 405, got %d", w.Code)
+	}
+
+	w := call(http.MethodPost, testToken, "http://127.0.0.1:54321")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	var cat vault.FolderCatalog
+	if err := json.Unmarshal(w.Body.Bytes(), &cat); err != nil {
+		t.Fatal(err)
+	}
+	if cat.FolderCount != 2 || cat.Folders[0].Name != "work" || cat.Folders[1].Name != "work/sub" {
+		t.Fatalf("unexpected folders returned: %+v", cat.Folders)
+	}
+	if len(fv.WriteAttempts()) != 0 {
+		t.Fatal("listing folders must cause ZERO upstream write attempts")
+	}
+	if strings.Contains(w.Body.String(), fv.ClientSecret) || strings.Contains(w.Body.String(), fv.AccessToken) {
+		t.Fatal("folders response leaked secret or access token")
+	}
+}

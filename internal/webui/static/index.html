@@ -53,6 +53,26 @@
 
     <section class="card">
       <h2>2. 设置匹配条件并预览（Dry-Run）</h2>
+
+      <div class="folder-browser">
+        <div class="folder-browser-bar">
+          <button id="btn-load-folders" type="button" class="secondary">加载 / 刷新我的文件夹列表</button>
+          <input type="text" id="folder-filter" class="folder-filter hidden" autocomplete="off" placeholder="输入关键字筛选文件夹（支持中文/英文/路径片段）">
+        </div>
+        <p id="folders-catalog-msg" class="muted" role="status">正在准备加载当前仓库的文件夹列表…</p>
+        <div id="folders-catalog-wrap" class="hidden">
+          <p id="folders-catalog-summary" class="muted catalog-summary"></p>
+          <div class="folder-catalog-scroll">
+            <table>
+              <thead>
+                <tr><th>文件夹路径</th><th class="num-col">本级条目</th><th class="act-col">操作</th></tr>
+              </thead>
+              <tbody id="folders-catalog-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
       <div class="form-grid">
         <label for="target">匹配目标（文件夹路径）</label>
         <input type="text" id="target" autocomplete="off" placeholder="例如：工作/项目A/已归档">
